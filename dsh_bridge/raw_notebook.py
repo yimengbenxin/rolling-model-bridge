@@ -139,26 +139,20 @@ class RawSessionNotebook:
         return NotebookLookupReceipt(True, mode, *counts, len(ids) if mode=='count' else len(rows), bool(next_cursor),
             next_cursor, obs, len(obs), tuple(ids), 'partial' if next_cursor else 'complete')
 
-_JSON_CALL = re.compile(r'<tool_call>\s*(.*?)\s*</tool_call>', re.S)
-_OTHER_TOOL = re.compile(r'<function=(?!query_raw_notebook\b)\w+|"name"\s*:\s*"(?!query_raw_notebook")[^"]+"')
 def run_notebook_assisted_turn(notebook: RawSessionNotebook, *, workspace_id: str, before_turn_id: int,
         closure_edges: Sequence[Mapping[str, Any]], run_step_fn: Callable, parse_output_fn: Callable, max_hops: int = 2):
     history, receipts, hops_used, cap = [], [], 0, min(2, max_hops)
     while True:
         result, broken, calls = run_step_fn(history), False, []
-        try: calls = [b for b in parse_output_fn(result) if b['type'] == 'tool-call']
-        except (TypeError, ValueError):
-            raw = re.sub(r'^\s*<think>.*?</think>\s*', '', getattr(result, 'text', '') or '', flags=re.S)
-            blobs = _JSON_CALL.findall(raw) if '<tool_call>' not in _JSON_CALL.sub('', raw) else []
-            with suppress(TypeError, ValueError):
-                objs = [json.loads(b) for b in blobs]
-                if objs and all(isinstance(o, dict) and isinstance(o.get('name'), str) for o in objs):
-                    calls = [{'type': 'tool-call', 'name': o['name'], 'arguments': o['arguments']
-                              if isinstance(o.get('arguments'), str) else json.dumps(o.get('arguments', {}))} for o in objs]
-            broken = not calls
+        try:
+            calls = [b for b in parse_output_fn(result) if b['type'] == 'tool-call']
+        except (TypeError, ValueError) as exc:
+            if getattr(exc, 'tool_name', None) not in (None, 'query_raw_notebook') or hops_used >= cap:
+                return result, receipts
+            broken = True
         queries = [b for b in calls if b['name'] == 'query_raw_notebook']
-        if (broken and (_OTHER_TOOL.search(getattr(result, 'text', '') or '') or hops_used >= cap)
-                or not broken and (not queries or calls != queries)): return result, receipts
+        if not broken and (not queries or calls != queries):
+            return result, receipts
         history.append({'role': 'assistant', 'content': result.text})
         if broken or hops_used >= cap:
             note = '原始记录查询格式无效，请直接依据已有信息作答。' if broken else '原始记录查询已达单轮上限，请直接依据已有信息作答。'

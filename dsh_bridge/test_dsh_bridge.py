@@ -1,4 +1,4 @@
-"""End-to-end contract and integration tests for Rolling Parametric Memory Bridge v2.0 (dsh_bridge).
+"""End-to-end contract and integration tests for PLAN-0070 v3 (dsh_bridge).
 
 Covers:
 1. Static architectural gates (combined <=200 lines adapter, max line <=115 chars, no `;` statement cramming,
@@ -769,7 +769,7 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertEqual(by_key['css_var:--brand-primary'].structured_payload['concept_views'], ())
         self.assertEqual(by_key['css_var:--brand-primary'].structured_payload['canonical_action']['concept_views'], ())
 
-        # Guard rank-1 & HTML cursor: dom_id HTML tag wrapper strips to bare #id and non-atomic Chinese sentence -> causal_clause_graph.
+        # Guard PLAN-0080: dom_id HTML tag wrapper strips to bare #id and non-atomic Chinese sentence -> causal_clause_graph.
         p80_items = {
             'items': [
                 {
@@ -808,6 +808,45 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertEqual(p80_by_key['dom_id:#summary-grid'].structured_payload['entity_cue'], 'board.html')
         self.assertEqual(p80_by_key['fact:crank_origin'].value_form, 'causal_clause_graph')
         self.assertEqual(p80_by_key['fact:crank_origin'].structured_payload['canonical_action']['target_text'], '')
+
+        # Guard PLAN-0081: adaptive large-turn block budget (<=4 blocks on 288KB turn, lossless) and slot-keyed symbol contract.
+        huge_turn = '\n'.join(f'Record {idx:05d} Alpha.' for idx in range(13800))
+        huge_blocks = list(_blocks(huge_turn))
+        self.assertLessEqual(len(huge_blocks), 4)
+        self.assertTrue(all(f'Record {idx:05d} Alpha.' in '\n'.join(huge_blocks) for idx in (0, 6900, 13799)))
+        p81_items = {
+            'items': [
+                {
+                    'assertion': 'Card count is 4',
+                    'conflict_key': 'ui:card_count',
+                    'canonical_value': '4',
+                    'value_form': 'verbatim_symbol',
+                    'epistemic_state': 'confirmed',
+                    'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 'spec', 'conclusion': '4 cards'},
+                    'context': {'why_said': 'spec', 'situation': 'init', 'credibility': '可信'},
+                },
+                {
+                    'assertion': 'Theme color --brand-main: #22c55e (active)',
+                    'conflict_key': 'css_var:--brand-main',
+                    'canonical_value': '#22c55e (active)',
+                    'value_form': 'verbatim_symbol',
+                    'epistemic_state': 'confirmed',
+                    'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 'spec', 'conclusion': '#22c55e'},
+                    'context': {'why_said': 'spec', 'situation': 'init', 'credibility': '可信'},
+                },
+            ]
+        }
+        p81_events, _ = structure_completed_turns(
+            [{'turn_id': 3, 'timestamp': '2026-12-02T03:10:00+00:00',
+              'user_text': 'Card count is 4; --brand-main: #22c55e.', 'assistant_text': '', 'tool_outcomes': []}],
+            workspace_id='ws-p81',
+            generate_fn=lambda *_: json.dumps(p81_items, ensure_ascii=False),
+        )
+        p81_by_key = {e.tool_receipt['conflict_key']: e for e in p81_events}
+        self.assertEqual(p81_by_key['ui:card_count'].value_form, 'causal_clause_graph')
+        self.assertEqual(p81_by_key['ui:card_count'].structured_payload['canonical_action']['target_text'], '')
+        self.assertEqual(p81_by_key['css_var:--brand-main'].value_form, 'verbatim_symbol')
+        self.assertEqual(p81_by_key['css_var:--brand-main'].structured_payload['canonical_value'], '#22c55e')
 
         window_prompts: list[str] = []
         win_events, _ = structure_completed_turns(
@@ -888,6 +927,20 @@ class ToolCodecContracts(unittest.TestCase):
                '<parameter=start>7</parameter><parameter=end>null</parameter></function></tool_call>')
         args = json.loads(parse_assistant_output(raw, spec)[0]['arguments'])
         self.assertEqual(args, dict(new_string=code, start=7, end=None))
+
+        from dsh_bridge import tool_codec
+
+        qwen3_json = '<tool_call>\n{"name": "edit_file", "arguments": {"new_string": "ok", "start": 3, "end": null}}\n</tool_call>'
+        blocks_j = parse_assistant_output(qwen3_json, spec)
+        self.assertEqual(json.loads(blocks_j[0]['arguments']), dict(new_string='ok', start=3, end=None))
+        self.assertEqual(tool_codec.classify_tool_stream_state(qwen3_json + '\nDone.'), 'PROSE')
+
+        with self.assertRaises(tool_codec.ToolCallFormatError) as ctx_w:
+            parse_assistant_output('<tool_call><function=write>', list(GAUGE_CORE_TOOLS))
+        self.assertEqual(ctx_w.exception.tool_name, 'write')
+        with self.assertRaises(tool_codec.ToolCallFormatError) as ctx_partial:
+            parse_assistant_output('<tool_call><function=query_raw_noteb', [])
+        self.assertIsNone(ctx_partial.exception.tool_name)
 
     def test_client_yields_first_utf8_delta_before_terminal_frame(self):
         plugin = Path(__file__).parent / 'dsh_plugin/index.mjs'
@@ -1106,7 +1159,7 @@ class ColabServerContracts(unittest.TestCase):
         self.assertGreater(deltas[5][-1], 0)  # Lexical injection in the write body.
         self.assertFalse(any(deltas[-1]))  # A satisfied value stays closed after </tool_call>.
 
-        # Guard rank-1 & HTML cursor: tentative '<' followed by HTML tag name in PROSE replays into cursor/material_ids without ping-pong.
+        # Guard PLAN-0080: tentative '<' followed by HTML tag name in PROSE replays into cursor/material_ids without ping-pong.
         replay_seen: list[list[int]] = []
 
         def record_gate(gate, hidden, latch, ids_seen, env, **kwargs):
@@ -1131,6 +1184,48 @@ class ColabServerContracts(unittest.TestCase):
                                             bridge_delta_turns=[], prior_turn_history_chars=0))
             self.runtime.handle_probe(dict(session_id='runtime-context', prompt=human, prior_turn_history_chars=0), 1)
         self.assertEqual(self.adapter.tokenizer.decode(replay_seen[-1]), '12px <section>')
+
+        # Guard PLAN-0081: intra-turn <tool_response> already containing 12px releases that slot on subsequent edit steps,
+        # while a newly overridden unseen value (24px) retains full CONSTRUCTIVE_PAYLOAD lexical emission inside edit.
+        edit_deltas_seen: list[list[int]] = []
+        edit_prefix = '<tool_call><function=edit><parameter=old_string>x</parameter><parameter=new_string>\n'
+
+        def drive_edit(header, turn, *, step_gate_fn, layer_delta_fn, **kwargs):
+            hidden = self.adapter.probe_text(turn.user_text, header=header)
+            seq = hidden.unsqueeze(0)
+            inputs = torch.ones(1, 1, self.adapter.geometry.intermediate_size)
+            for prefix in ('', '<tool_ca', edit_prefix):
+                ids = self.adapter.tokenizer.encode(prefix) if prefix else []
+                step_gate_fn(hidden, ids, hidden, h_user_seq=seq)
+                edit_deltas_seen.append([layer_delta_fn(layer, inputs, None).count_nonzero().item()
+                                         for layer in self.adapter.config.zone2_layers])
+            return original_generate(header, turn, **kwargs)
+
+        def edit_gate_step(gate, hidden, latch, ids, env, **kwargs):
+            kwargs['threshold'] = replace(kwargs['threshold'], gamma_safe=-10., gamma_in=-10., theta_close=2.0, gamma_by_uid=None)
+            return original_gate(gate, hidden, latch, ids, env, **kwargs)
+
+        edit_user = {'role': 'user', 'content': 'Apply the configured --accent to sample.html.'}
+        sat_messages = [edit_user, {'role': 'user', 'content': '<tool_response>:root { --accent: 12px; }</tool_response>'}]
+        edit_payload = dict(payload, session_id='edit-continuity', current_turn_messages=sat_messages)
+        self.runtime.handle_ingest(dict(session_id='edit-continuity', system=payload['system'], tools=payload['tools'],
+                                        bridge_delta_turns=[delta_turn], prior_turn_history_chars=0))
+        with patch.object(self.adapter, 'generate_turn', side_effect=drive_edit), \
+                patch.object(ECGate, 'step_gate', edit_gate_step):
+            self.runtime.handle_bridge(edit_payload, wire_request_bytes=1)
+        self.assertEqual(edit_deltas_seen[-1][-1], 0)
+        self.runtime.handle_ingest(dict(
+            session_id='edit-continuity', system=payload['system'], tools=payload['tools'],
+            bridge_delta_turns=[dict(turn_id=2, timestamp='2099-01-01T00:00:00+00:00',
+                                     user_text='将 --accent 更新为 24px', assistant_text='Updated.',
+                                     tool_outcomes=[dict(name='edit', ok=True, path='sample.html')])],
+            prior_turn_history_chars=0,
+        ))
+        edit_deltas_seen.clear()
+        with patch.object(self.adapter, 'generate_turn', side_effect=drive_edit), \
+                patch.object(ECGate, 'step_gate', edit_gate_step):
+            self.runtime.handle_bridge(edit_payload, wire_request_bytes=1)
+        self.assertGreater(edit_deltas_seen[-1][-1], 0)
 
     def test_notebook_uses_completed_turn_and_rejects_late_or_foreign_probe(self):
         payload = dict(session_id='notebook', workspace_id='team', source_msg_id='stable-id',
@@ -1601,7 +1696,7 @@ class RealDshTwoTurnIntegration(unittest.TestCase):
             with (
                 patch.object(benchmark_runner, 'run_dsh_turn', wraps=benchmark_runner.run_dsh_turn) as dsh,
                 patch('slot.native_gauge.judge_client', return_value=('eco', object())),
-                patch('v5.eco_api.dispatch', return_value=[bad_vote] * control_count) as dispatch,
+                patch('fb0.structure.dispatch', return_value=[bad_vote] * control_count) as dispatch,
             ):
                 rc = benchmark_runner.main([
                     '--server-url', f'http://127.0.0.1:{srv.server_port}',
@@ -1613,7 +1708,7 @@ class RealDshTwoTurnIntegration(unittest.TestCase):
             self.assertEqual(len(gauge_headers_had_tools), 7)
             self.assertTrue(all(gauge_headers_had_tools))
             summary = json.loads((out_dir / 'comparison_summary.json').read_text(encoding='utf-8'))
-            self.assertEqual(summary['schema_version'], 'rpmb-dsh-v2')
+            self.assertEqual(summary['schema_version'], 'plan-0072-v2')
             self.assertEqual(summary['error_code'], 'JUDGE_CALIBRATION_FAILED')
             native_calls = [call.kwargs for call in dsh.call_args_list
                             if call.kwargs['prompt'].startswith(benchmark_runner.WRITE_PROBE_SYSTEM_PROMPT)]

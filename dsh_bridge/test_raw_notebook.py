@@ -164,7 +164,7 @@ class RawSessionNotebookContracts(unittest.TestCase):
         self.assertIn('Sweden', receipts[0].formatted_obs)
 
         trunc_steps = [
-            ModelResult('<tool_call>\n<function=query_raw_notebook>\n<parameter=mode>search'),
+            ModelResult('<tool_call>\n<function=query_raw_noteb'),
             ModelResult('2019.'),
         ]
         seen_hist = []
@@ -185,6 +185,11 @@ class RawSessionNotebookContracts(unittest.TestCase):
         )
         self.assertIs(result3, bad_write)
         self.assertEqual(receipts3, [])
+
+        from pathlib import Path
+        nb_src = (Path(__file__).parent / 'raw_notebook.py').read_text(encoding='utf-8')
+        self.assertNotIn('<function=', nb_src)
+        self.assertNotIn('<think>', nb_src)
 
 
 if __name__ == '__main__':
