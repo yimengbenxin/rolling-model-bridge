@@ -57,6 +57,7 @@ from datetime import datetime, timezone
 from functools import partial
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import os
 from pathlib import Path
@@ -92,6 +93,9 @@ from .tool_codec import build_fixed_header, parse_assistant_output, split_turn_f
 
 _PROBE_SYSTEM_DEFAULT = (
     'Answer the factual question about the current workspace specifications concisely and directly.'
+)
+_CONSTRUCTIVE_TOOLS: tuple[str, ...] = tuple(
+    inspect.signature(tool_codec.classify_tool_stream_state).parameters['constructive_tools'].default
 )
 
 _NEUTRAL_TRAJECTORIES: tuple[tuple[str, str], ...] = (
@@ -520,25 +524,7 @@ class BridgeServerRuntime:
             raise HttpError(400, 'INVALID_REQUEST', 'turn_id must be an integer') from exc
 
     def _compiler_meta(self, meta: dict[str, Any]) -> dict[str, Any]:
-        pop = str(meta.get('population') or '')
-        if re.match(r'^session-[0-9a-f-]{8,}$', pop, re.IGNORECASE):
-            pop = '当轮任务'
-        attribute = meta.get('attribute') or meta['conflict_key'][1]
-        is_code_slot = str(attribute).startswith(('css_var:', 'const:', 'dom_id:'))
-        structured = meta.get('structured_payload') or {}
-        value_form = meta.get('value_form') or structured.get('value_form') or ''
-        clean = dict(meta, population=pop, rendered_text=meta['claim_text'])
-        value = structured.get('canonical_value', meta.get('canonical_value', ''))
-        non_lexical = value_form in ('causal_clause_graph', 'persona_register')
-        if isinstance(ca := clean.get('canonical_action'), dict) and ca.get('target_text'):
-            if non_lexical:
-                clean['canonical_action'] = {**ca, 'target_text': ''}
-        elif 'canonical_action' not in clean and value and not non_lexical:
-            category = meta.get('category') or next(
-                (scope.removeprefix('类目:') for scope in meta['scopes'] if scope.startswith('类目:')), '')
-            domain = f'{category}:{attribute}'.strip(':') if is_code_slot else meta['claim_text']
-            clean['canonical_action'] = {'domain': domain, 'target_text': value}
-        return clean
+        return dict(meta, rendered_text=meta['claim_text'])
 
     def _sync_bridge_turns(
         self, session: BridgeSession, turns: list[dict[str, Any]], header: FixedHeader,
@@ -708,32 +694,72 @@ class BridgeServerRuntime:
         cursor = PrefixCursorState({})
         gains: dict[str, float] = {}
         hedged: frozenset[str] = frozenset()
-        whitespace, suppress_lexical = True, False
-        material_ids = []
+        has_constructive_tools = any(f'"name": "{name}"' in header.tools_json for name in _CONSTRUCTIVE_TOOLS)
+        whitespace = True
+        suppress_all = False
+        suppress_lexical = has_constructive_tools
+        was_constructive = False
+        prev_ids: list[int] = []
+        pending_frame: list[tuple[int, bool]] = []
+        material_ids: list[int] = []
         h_user_override = (self.adapter.probe_text(human_text, header=header, pool='tokens')
                            if extra_messages else None)
 
         def on_token(hidden, ids, h_user, *, h_user_seq=None):
-            nonlocal latch, cursor, gains, hedged, whitespace, suppress_lexical
+            nonlocal latch, cursor, gains, hedged, whitespace, suppress_all, suppress_lexical, was_constructive, prev_ids
+            prev_whitespace = whitespace
             if ids:
+                if len(ids) > len(prev_ids) and list(ids[:len(prev_ids)]) == prev_ids:
+                    added = list(ids[len(prev_ids):])
+                else:
+                    pending_frame.clear()
+                    added = [ids[-1]]
+                prev_ids = list(ids)
                 decoded = self.adapter.tokenizer.decode(ids)
                 segment = tool_codec.classify_tool_stream_state(decoded)
-                was_suppressed = suppress_lexical
-                suppress_lexical = segment in ('THINK', 'XML_TAG_FRAME', 'AUDIT_TOOL_ARGS')
-                if suppress_lexical:
+                was_suppressed_all = suppress_all
+                suppress_all = segment in ('THINK', 'XML_TAG_FRAME', 'AUDIT_TOOL_ARGS')
+                suppress_lexical = suppress_all or (has_constructive_tools and segment != 'CONSTRUCTIVE_PAYLOAD')
+                if suppress_all:
+                    suffix = decoded[decoded.rfind('<'):] if '<' in decoded else ''
+                    is_tentative_lt = (
+                        segment == 'XML_TAG_FRAME'
+                        and bool(suffix)
+                        and suffix not in ('<tool_call>', '</parameter>')
+                        and ('<tool_call>'.startswith(suffix)
+                             or (was_constructive and '</parameter>'.startswith(suffix)))
+                    )
+                    if is_tentative_lt:
+                        for idx, tok in enumerate(added):
+                            pending_frame.append((tok, whitespace if idx == 0 else False))
+                        whitespace = decoded.endswith((' ', '\t', '\n'))
+                    else:
+                        pending_frame.clear()
+                        if suffix == '</parameter>':
+                            was_constructive = False
                     gains = {}
                     return gains
-                if not was_suppressed:
-                    material_ids.append(ids[-1])
-                if latch.locked_uid and not was_suppressed:
-                    cursor = cursor.advance(ids[-1], {latch.locked_uid: units_d[latch.locked_uid]},
-                                            after_whitespace=whitespace)
-                whitespace = decoded.endswith((' ', '\t', '\n'))
+                was_constructive = segment == 'CONSTRUCTIVE_PAYLOAD'
+                if was_suppressed_all and not pending_frame:
+                    whitespace = True
+                else:
+                    replay = [*pending_frame, *((tok, whitespace if idx == 0 else False) for idx, tok in enumerate(added))]
+                    pending_frame.clear()
+                    for tok, ws in replay:
+                        material_ids.append(tok)
+                        if latch.locked_uid:
+                            cursor = cursor.advance(tok, {latch.locked_uid: units_d[latch.locked_uid]},
+                                                    after_whitespace=ws)
+                    whitespace = decoded.endswith((' ', '\t', '\n'))
             decision = gate.step_gate(hidden, latch, material_ids, {}, bank=bank, threshold=threshold, h_user=h_user,
                                       h_user_seq=h_user_override if h_user_override is not None else h_user_seq,
                                       has_generated=bool(ids), query_text=human_text)
             if decision.locked_uid != latch.locked_uid:
                 cursor = PrefixCursorState({}, released=cursor.released)
+                if ids and decision.locked_uid is None and decision.active_queue and not whitespace:
+                    nxt = decision.active_queue[0]
+                    if nxt in units_d:
+                        cursor = cursor.advance(ids[-1], {nxt: units_d[nxt]}, after_whitespace=prev_whitespace)
             latch, gains, hedged = decision.next_latch, decision.active_gains, decision.hedged_uids
             return gains
 
@@ -743,7 +769,7 @@ class BridgeServerRuntime:
                 layer, inputs, gains, units_d, cursor, spec=self.route_spec_d, shared_basis=self.basis,
                 after_whitespace=whitespace, h_pre_lex=h_pre_lex, active_queue=latch.queue, locked_uid=latch.locked_uid,
                 k_pre_lex=bank.k_pre_lex, gate_params=gate.provider_params, suppress_lexical=suppress_lexical,
-                suppress_all=suppress_lexical, hedged_uids=hedged,
+                suppress_all=suppress_all, hedged_uids=hedged,
             )
             if locked != latch.locked_uid:
                 latch = latch.with_locked(locked, len(material_ids))

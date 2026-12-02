@@ -49,6 +49,8 @@ _PHATIC_BLOCK_RE = re.compile(
 _SCOPE_WEIGHTS = dict(root_carrier=0.95, governing_boundary=0.85,
                       contextual_medium=0.50, incidental_accompaniment=0.20)
 _VALUE_FORMS = ('verbatim_symbol', 'causal_clause_graph', 'persona_register')
+_OPAQUE_SESSION_RE = re.compile(r'^session-[0-9a-f-]{8,}$', re.IGNORECASE)
+_NON_ATOMIC_VALUE_RE = re.compile(r'[<>。\n！？!?；;]')
 _WORD_LIMIT = r'\d+(?:\s*[–—~～-]\s*\d+)?\s*字(?:以?内|左右)?'
 _TRANSIENT_RE = re.compile(
     r'(?:并且?|同时)?\s*请?\s*(?:本轮|本次|当轮)?\s*(?:只|仅)?\s*(?:'
@@ -89,13 +91,16 @@ STRUCTURER_HEADER = FixedHeader(
         'non-necessary scopes such as category, module, tool, file, factory). Classify each scope by its causal role: '
         'root_carrier, governing_boundary, contextual_medium, or incidental_accompaniment. Files mentioned alongside '
         'a rule are incidental unless the rule explicitly targets them. '
-        'Provide subject_id (who the proposition is about, preserving exact names and using speaker_ref for self-reference), '
-        'value_form (verbatim_symbol, causal_clause_graph, or persona_register), and epistemic_state '
+        'Provide subject_id (use "workspace" for workspace-wide coding, style, layout, persona, taboo, or format '
+        'rules so temporal overrides share one slot key, and use exact entity or speaker names for third-person '
+        'or biographical facts), value_form (verbatim_symbol for short atomic identifiers/values/names/dates only, '
+        'causal_clause_graph for multi-word clauses or structural rules, or persona_register), and epistemic_state '
         '(confirmed for stated facts, candidate for proposals, unknowable for insufficient evidence). '
         'When given a "turns" list of consecutive dialogue turns, include "turn_id" on each item matching the turn where it was stated. '
         'Preserve the exact source_clause, including any uncertainty markers. Use persona_register for habitual '
         'address or interpersonal register, including standalone phatic utterances. '
-        'Provide normalized conflict_key, canonical_value (the complete value), entity_cue (subject without the value), '
+        'Provide normalized conflict_key, canonical_value (for dom_id:#id emit only the bare "#id" selector without '
+        'HTML tags), entity_cue (the specific named project, workshop, system, or entity without canonical_value), '
         'and three semantically diverse concept_views describing the attribute without its canonical_value: '
         'technical name in context, plain functional meaning, and everyday operating language. '
         'and secondary context (why_said, situation, credibility in ["可信","不可知"]). '
@@ -110,7 +115,7 @@ STRUCTURER_HEADER = FixedHeader(
         'JSON schema: {"items":[{"assertion":"--brand-primary: #2563eb",'
         '"conflict_key":"css_var:--name|const:NAME|fact:NAME|persona:NAME|taboo:NAME|format:NAME|constraint:NAME|'
         'target_file|offline_policy|dom_id:#id|layout:NAME|interaction:NAME",'
-        '"canonical_value":"#2563eb","entity_cue":"页面根样式","source_clause":"--brand-primary: #2563eb",'
+        '"canonical_value":"#2563eb","entity_cue":"北站仓储调度面板","source_clause":"--brand-primary: #2563eb",'
         '"subject_id":"workspace","value_form":"verbatim_symbol","epistemic_state":"confirmed",'
         '"concept_views":["根样式变量 --brand-primary 的主色设定","站点主视觉品牌配色","界面主题用什么主色"],'
         '"module":"样式变量|配置常量|档案事实|目标文件|离线约束|页面结构|交互逻辑|页面规范|人设规范|禁忌约束|输出格式|通用约束",'
@@ -675,10 +680,23 @@ def structure_completed_turns(
             conflict_key = _normalize_conflict_key(str(item.get('conflict_key') or ''), f'slot_{turn_id}_{ingest_seq}')
             value = item.get('canonical_value')
             canonical_value = (str(value).strip() if value is not None else '') or assertion
+            if conflict_key.startswith('dom_id:'):
+                dom_ident = '#' + conflict_key.split(':', 1)[1].lstrip('#')
+                if any(ch in canonical_value for ch in '<>` ') or not canonical_value.startswith('#'):
+                    canonical_value = dom_ident
+            elif conflict_key.startswith(('css_var:', 'const:')) or conflict_key == 'target_file':
+                canonical_value = canonical_value.strip('`').strip() or canonical_value
             rel, r_valid = _validate_and_normalize_relation(item.get('R'), '证据不足', assertion)
-            claim_subject = explicit_subject or item.get('subject_id') or turn.get('speaker_ref') or workspace
-            subject = str(claim_subject).strip() or workspace
-            population = workspace if subject == 'workspace' else subject
+            clean_ws = '当轮任务' if _OPAQUE_SESSION_RE.match(workspace) else workspace
+            raw_subj = str(explicit_subject or item.get('subject_id') or turn.get('speaker_ref') or '').strip()
+            if not raw_subj or raw_subj == 'workspace' or _OPAQUE_SESSION_RE.match(raw_subj):
+                subject = population = clean_ws
+            else:
+                stripped_subj = ' '.join(
+                    str(check_or_strip_target_leakage(raw_subj, canonical_value, strip=True)).split()
+                ).strip(' :：=,，。')
+                subject = stripped_subj or clean_ws
+                population = clean_ws if raw_subj in seen_files else subject
 
             source_clause = str(item.get('source_clause') or '').strip()
             evidence = []
@@ -719,8 +737,15 @@ def structure_completed_turns(
             category = str(item.get('category') or '').strip() or '前端页面'
             scopes = _build_scopes(workspace, seen_files, item.get('scopes'), module, category,
                                    conflict_key, assertion, canonical_value)
-            cue = ' '.join(str(item.get('entity_cue') or '').split())
-            entity_cue = ' '.join(str(check_or_strip_target_leakage(cue, canonical_value, strip=True)).split()).strip(' :：=,，。')
+            raw_cue = ' '.join(str(item.get('entity_cue') or '').split())
+            if not raw_cue or raw_cue in ('workspace', '页面根样式', ':root') or _OPAQUE_SESSION_RE.match(raw_cue):
+                raw_cue = next(
+                    (f for f in seen_files if not check_or_strip_target_leakage(f, canonical_value)),
+                    '',
+                ) or (subject if subject != '当轮任务' else category)
+            entity_cue = ' '.join(
+                str(check_or_strip_target_leakage(raw_cue, canonical_value, strip=True)).split()
+            ).strip(' :：=,，。')
             views = _sanitize_concept_views(item.get('concept_views'), canonical_value=canonical_value,
                                             conflict_key=conflict_key, assertion=assertion, cause=rel['cause'],
                                             conclusion=rel['conclusion'], entity_cue=entity_cue, module_name=module)
@@ -730,8 +755,20 @@ def structure_completed_turns(
             elif value_form not in _VALUE_FORMS:
                 value_form = ('persona_register' if conflict_key.startswith('persona:') else
                               'verbatim_symbol' if value is not None else 'causal_clause_graph')
+            if value_form == 'verbatim_symbol' and (
+                _NON_ATOMIC_VALUE_RE.search(canonical_value)
+                or ('，' in canonical_value and len(canonical_value) > 16)
+                or len(canonical_value) > 64
+            ):
+                value_form = 'causal_clause_graph'
             lexical = value_form == 'verbatim_symbol' and not conflict_key.startswith(_NON_LEXICAL_PREFIXES)
             action_views = [view for view in views if not check_or_strip_target_leakage(view, canonical_value)] if lexical else views
+            slot_label = f'{module}:{conflict_key}'
+            base_domain = (
+                ' '.join(str(check_or_strip_target_leakage(slot_label, canonical_value, strip=True)).split()).strip(' :：')
+                if lexical else slot_label
+            )
+            domain_text = ' · '.join(dict.fromkeys(p for p in (base_domain, *action_views[:2]) if p)) or module
             # A causal clause graph binds the Stage-1 cause and conclusion to their logical edge roles.
             clause_nodes = []
             if value_form == 'causal_clause_graph':
@@ -741,15 +778,17 @@ def structure_completed_turns(
                                      for role in roles.get(rel['type'], ('SEQUENCE',))]
                 clause_nodes.append({'edge_role': 'PROHIBIT' if conflict_key.startswith('taboo') else 'SEQUENCE',
                                      'text': rel['conclusion']})
+            # Keep concept_views empty across both unit root and canonical_action so frozen ec_gate uses
+            # signed rank-1 operation projection + k_scoped conjunction (multi-view ec_gate gap logged for signed conjunction).
             payload = {
-                'canonical_value': canonical_value, 'entity_cue': entity_cue, 'concept_views': views,
+                'canonical_value': canonical_value, 'entity_cue': entity_cue, 'concept_views': (),
                 'value_form': value_form, 'clauses': clause_nodes, 'epistemic_state': epistemic, 'subject_id': subject,
                 'speaker_ref': speaker, 'source_msg_id': source_msg_id, 'source_kind': source_kind,
                 'scope_roles': {f"{s['type']}:{s['value']}": s['role'] for s in scopes},
                 'corroboration': cached is not None,
-                'canonical_action': {'domain': f'{module}:{conflict_key}',
+                'canonical_action': {'domain': domain_text,
                                      'target_text': canonical_value if lexical else '',
-                                     'concept_views': action_views, 'entity_cue': entity_cue},
+                                     'concept_views': (), 'entity_cue': entity_cue},
             }
             receipt = {
                 'exit_code': 0 if tool_succeeded else 1 if tool_outcomes else None, 'verified': verified,

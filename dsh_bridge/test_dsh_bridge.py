@@ -766,6 +766,48 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertFalse(by_key['css_var:--helper-bg'].tool_receipt['verified'])
         self.assertEqual(by_key['constraint:theme_reuse'].value_form, 'causal_clause_graph')
         self.assertEqual(by_key['constraint:theme_reuse'].structured_payload['canonical_action']['target_text'], '')
+        self.assertEqual(by_key['css_var:--brand-primary'].structured_payload['concept_views'], ())
+        self.assertEqual(by_key['css_var:--brand-primary'].structured_payload['canonical_action']['concept_views'], ())
+
+        # Guard rank-1 & HTML cursor: dom_id HTML tag wrapper strips to bare #id and non-atomic Chinese sentence -> causal_clause_graph.
+        p80_items = {
+            'items': [
+                {
+                    'assertion': '页面必须包含容器 <section id="summary-grid">',
+                    'conflict_key': 'dom_id:#summary-grid',
+                    'canonical_value': '<section id="summary-grid">',
+                    'entity_cue': ':root',
+                    'subject_id': 'session-628613d7-260b-4958-838b-ab97c17cd57c',
+                    'value_form': 'verbatim_symbol',
+                    'epistemic_state': 'confirmed',
+                    'concept_views': ['网格容器组件', '四卡统计区'],
+                    'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 'spec', 'conclusion': '#summary-grid'},
+                    'context': {'why_said': 'spec', 'situation': 'init', 'credibility': '可信'},
+                },
+                {
+                    'assertion': '#crank-arm 的旋转中心是曲柄中心，而不是轮轴中心。',
+                    'conflict_key': 'fact:crank_origin',
+                    'canonical_value': '#crank-arm 的旋转中心是曲柄中心，而不是轮轴中心。',
+                    'value_form': 'verbatim_symbol',
+                    'epistemic_state': 'confirmed',
+                    'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 'spec', 'conclusion': '旋转中心'},
+                    'context': {'why_said': 'spec', 'situation': 'init', 'credibility': '可信'},
+                },
+            ]
+        }
+        p80_events, _ = structure_completed_turns(
+            [{'turn_id': 2, 'timestamp': '2026-12-02T03:05:00+00:00',
+              'user_text': '页面必须包含容器 <section id="summary-grid">；#crank-arm 的旋转中心是曲柄中心，而不是轮轴中心。',
+              'assistant_text': '', 'tool_outcomes': [{'name': 'write', 'ok': True, 'path': 'board.html', 'summary': 'ok'}]}],
+            workspace_id='session-628613d7-260b-4958-838b-ab97c17cd57c',
+            generate_fn=lambda *_: json.dumps(p80_items, ensure_ascii=False),
+        )
+        p80_by_key = {e.tool_receipt['conflict_key']: e for e in p80_events}
+        self.assertEqual(p80_by_key['dom_id:#summary-grid'].structured_payload['canonical_value'], '#summary-grid')
+        self.assertEqual(p80_by_key['dom_id:#summary-grid'].tool_receipt['population'], '当轮任务')
+        self.assertEqual(p80_by_key['dom_id:#summary-grid'].structured_payload['entity_cue'], 'board.html')
+        self.assertEqual(p80_by_key['fact:crank_origin'].value_form, 'causal_clause_graph')
+        self.assertEqual(p80_by_key['fact:crank_origin'].structured_payload['canonical_action']['target_text'], '')
 
         window_prompts: list[str] = []
         win_events, _ = structure_completed_turns(
@@ -1060,8 +1102,35 @@ class ColabServerContracts(unittest.TestCase):
         for seq in observed:
             torch.testing.assert_close(seq, expected)
         self.assertFalse(any(any(row) for row in deltas[1:5]))
+        self.assertEqual(deltas[0][-1], 0)  # Constructive tools suppress PROSE top-layer lexical hijack at step 0.
         self.assertGreater(deltas[5][-1], 0)  # Lexical injection in the write body.
         self.assertFalse(any(deltas[-1]))  # A satisfied value stays closed after </tool_call>.
+
+        # Guard rank-1 & HTML cursor: tentative '<' followed by HTML tag name in PROSE replays into cursor/material_ids without ping-pong.
+        replay_seen: list[list[int]] = []
+
+        def record_gate(gate, hidden, latch, ids_seen, env, **kwargs):
+            replay_seen.append(list(ids_seen))
+            kwargs['threshold'] = replace(kwargs['threshold'], gamma_in=-10., gamma_by_uid=None)
+            return original_gate(gate, hidden, latch, ids_seen, env, **kwargs)
+
+        def drive_html_prose(header, turn, *, step_gate_fn, layer_delta_fn, **kwargs):
+            hidden = self.adapter.probe_text(turn.user_text, header=header)
+            seq = hidden.unsqueeze(0)
+            inputs = torch.ones(1, 1, self.adapter.geometry.intermediate_size)
+            stream_tokens = self.adapter.tokenizer.encode('12px <section>')
+            for end in range(len(stream_tokens) + 1):
+                step_gate_fn(hidden, stream_tokens[:end], hidden, h_user_seq=seq)
+                for layer in self.adapter.config.zone2_layers:
+                    layer_delta_fn(layer, inputs, None)
+            return original_generate(header, turn, **kwargs)
+
+        with patch.object(self.adapter, 'generate_turn', side_effect=drive_html_prose), \
+                patch.object(ECGate, 'step_gate', record_gate):
+            self.runtime.handle_ingest(dict(session_id='runtime-context', system=colab_server._PROBE_SYSTEM_DEFAULT,
+                                            bridge_delta_turns=[], prior_turn_history_chars=0))
+            self.runtime.handle_probe(dict(session_id='runtime-context', prompt=human, prior_turn_history_chars=0), 1)
+        self.assertEqual(self.adapter.tokenizer.decode(replay_seen[-1]), '12px <section>')
 
     def test_notebook_uses_completed_turn_and_rejects_late_or_foreign_probe(self):
         payload = dict(session_id='notebook', workspace_id='team', source_msg_id='stable-id',
