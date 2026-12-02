@@ -59,5 +59,8 @@ if [ "$SETUP_NEED_NODE" = "1" ]; then
 PKG
     npm install --prefix "$DSH_DIR" --no-audit --no-fund --loglevel=error
   fi
-  echo "[setup_27b] node=$(node -v) dsh=$("$DSH_DIR/node_modules/.bin/dsh" --version)"
+  NODE_ACTUAL="$(node -v)"
+  DSH_ACTUAL="$("$DSH_DIR/node_modules/.bin/dsh" --version)"
+  [ "$NODE_ACTUAL" = "$NODE_VER" ] || { echo "[setup_27b] unexpected node=${NODE_ACTUAL}" >&2; exit 1; }
+  echo "[setup_27b] node=${NODE_ACTUAL} dsh=${DSH_ACTUAL}"
 fi
