@@ -1,4 +1,4 @@
-"""Rolling Parametric Memory Bridge v2.0 benchmark tasks: gauge reachability check, 4x5-turn frontend suites, 5-slice Dim-1 probes, and deliverable evaluator.
+"""PLAN-0072 benchmark tasks: gauge reachability check, 4x5-turn frontend suites, 5-slice Dim-1 probes, and deliverable evaluator.
 
 Module contract (frozen id: dsh-tasks-v2, task definitions & evaluator part):
 - Inputs:
@@ -819,14 +819,14 @@ BENCHMARK_SUITES: tuple[BenchmarkSuite, ...] = (
         target_filename=_VOXEL_FILENAME,
         turns=(
             (
-                'Design and create a very creative, elaborate, and detailed voxel art scene of a pagoda in a '
-                'beautiful garden with trees, including some cherry blossoms. Make the scene impressive and '
-                'varied and use colorful voxels. Use whatever libraries to get this done but make sure I can '
-                'paste it all into a single HTML file and open it in Chrome.'
-                '\n\nWrite voxel_pagoda.html in the current workspace. Keep all assets and code in that one '
-                'file with zero external CDN URLs or network dependencies. Render colorful 3D voxels on '
-                '<canvas id="voxel-canvas">. Define --sky-zenith: #1e293b; in :root and declare '
-                'const PAGODA_TIERS = 3; and const PETAL_COUNT = 90; in the inline script.'
+                'Use the file write tool directly to create a single-file offline HTML page `voxel_pagoda.html` '
+                'in the current workspace implementing a 3D voxel art pagoda and cherry blossom garden scene:\n'
+                '1. Strictly self-contained single HTML file for Chrome offline with zero external http/https CDN URLs;\n'
+                '2. Render colorful 3D voxels procedurally via compact loops on `<canvas id="voxel-canvas">`;\n'
+                '3. Define `--sky-zenith: #1e293b;` in `:root`, and declare `const PAGODA_TIERS = 3;` and '
+                '`const PETAL_COUNT = 90;` in the inline `<script>`.\n'
+                'Keep the code concise and compact (~120-170 lines total, avoiding hardcoded coordinate tables or '
+                'verbose boilerplate); once saved to disk, briefly summarize the created file.'
             ),
             (
                 'Update voxel_pagoda.html with interactive camera controls in #camera-controls. '
