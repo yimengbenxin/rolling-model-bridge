@@ -51,13 +51,11 @@ class RawSessionNotebook:
     def transaction(self):
         with self.lock:
             self.db.execute('SAVEPOINT ingest')
-            try:
-                yield
+            try: yield
             except BaseException:
                 self.db.execute('ROLLBACK TO ingest')
                 raise
-            finally:
-                self.db.execute('RELEASE ingest')
+            finally: self.db.execute('RELEASE ingest')
     def _stamp(self, value):
         stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
         return stamp if stamp.tzinfo else stamp.replace(tzinfo=self.tz)
@@ -65,27 +63,24 @@ class RawSessionNotebook:
                     raw_text: str | Any, *, role: str = 'user', source_kind: str = 'utterance') -> bool:
         raw, obj = str(raw_text), raw_text
         if isinstance(obj, str) and obj.lstrip().startswith('{'):
-            with suppress(json.JSONDecodeError):
-                obj = json.loads(raw)
+            with suppress(json.JSONDecodeError): obj = json.loads(raw)
         if isinstance(raw_text, dict) or isinstance(obj, dict) and {'conflict_key', 'scopes', 'R'}.intersection(obj):
             raise ValueError('Structured assertions forbidden in raw notebook')
         tuple(map(assert_no_dim2_leakage, (raw, workspace_id)))
         stamp = self._stamp(iso_timestamp)
         with self.lock:
-            return self.db.execute('INSERT OR IGNORE INTO notebook_turns VALUES(?,?,?,?,?,?,?,?,?)',
-                (workspace_id, msg_id, turn_id, speaker_ref, stamp.astimezone(timezone.utc).isoformat(),
-                 stamp.astimezone(self.tz).date().isoformat(), raw, role, source_kind)).rowcount == 1
+            return self.db.execute('INSERT OR IGNORE INTO notebook_turns VALUES(?,?,?,?,?,?,?,?,?)', (workspace_id,
+                msg_id, turn_id, speaker_ref, stamp.astimezone(timezone.utc).isoformat(),
+                stamp.astimezone(self.tz).date().isoformat(), raw, role, source_kind)).rowcount == 1
     def query(self, workspace_id: str, mode: str, *, phrase: str = '', speaker_ref: str | None = None,
               start_ts: str | None = None, end_ts: str | None = None, order: str = 'relevance',
               cursor: str | int | None = None, before_turn_id: int | None = None, reference_date: str | None = None,
               closure_edges: Sequence[Mapping[str, Any]] = ()) -> NotebookLookupReceipt:
         if mode not in _PARAMS['mode']['enum'] or order not in _PARAMS['order']['enum']:
             raise ValueError('Invalid notebook mode or order')
-        query = 'SELECT msg_id,turn_id,speaker_ref,ts,local_date,raw_text FROM notebook_turns'
-        filters, args = ['workspace_id=?'], [workspace_id]
+        query, filters, args = 'SELECT msg_id,turn_id,speaker_ref,ts,local_date,raw_text FROM notebook_turns', ['workspace_id=?'], [workspace_id]
         yesterday = ('昨天', 'yesterday')
-        if (start_ts or end_ts or '').lower() in yesterday:
-            start_ts, end_ts = start_ts or end_ts, end_ts or start_ts
+        if (start_ts or end_ts or '').lower() in yesterday: start_ts, end_ts = start_ts or end_ts, end_ts or start_ts
         for condition, value in [('speaker_ref=?', speaker_ref), ('turn_id<?', before_turn_id),
                                  ('ts>=?', start_ts), ('ts<?', end_ts)]:
             if value is None: continue
@@ -144,28 +139,40 @@ class RawSessionNotebook:
         return NotebookLookupReceipt(True, mode, *counts, len(ids) if mode=='count' else len(rows), bool(next_cursor),
             next_cursor, obs, len(obs), tuple(ids), 'partial' if next_cursor else 'complete')
 
+_JSON_CALL = re.compile(r'<tool_call>\s*(.*?)\s*</tool_call>', re.S)
+_OTHER_TOOL = re.compile(r'<function=(?!query_raw_notebook\b)\w+|"name"\s*:\s*"(?!query_raw_notebook")[^"]+"')
 def run_notebook_assisted_turn(notebook: RawSessionNotebook, *, workspace_id: str, before_turn_id: int,
         closure_edges: Sequence[Mapping[str, Any]], run_step_fn: Callable, parse_output_fn: Callable, max_hops: int = 2):
     history, receipts, hops_used, cap = [], [], 0, min(2, max_hops)
     while True:
-        result = run_step_fn(history)
-        calls = [b for b in parse_output_fn(result) if b['type']=='tool-call']
-        queries = [b for b in calls if b['name']=='query_raw_notebook']
-        if not queries or calls != queries:
-            return result, receipts
-        history.append({'role':'assistant', 'content':result.text})
-        if hops_used >= cap:
-            history.append({'role':'user','content':'<tool_response>\n[原始记录查询已达单轮上限，请直接依据已有信息作答。]\n</tool_response>'})
+        result, broken, calls = run_step_fn(history), False, []
+        try: calls = [b for b in parse_output_fn(result) if b['type'] == 'tool-call']
+        except (TypeError, ValueError):
+            raw = re.sub(r'^\s*<think>.*?</think>\s*', '', getattr(result, 'text', '') or '', flags=re.S)
+            blobs = _JSON_CALL.findall(raw) if '<tool_call>' not in _JSON_CALL.sub('', raw) else []
+            with suppress(TypeError, ValueError):
+                objs = [json.loads(b) for b in blobs]
+                if objs and all(isinstance(o, dict) and isinstance(o.get('name'), str) for o in objs):
+                    calls = [{'type': 'tool-call', 'name': o['name'], 'arguments': o['arguments']
+                              if isinstance(o.get('arguments'), str) else json.dumps(o.get('arguments', {}))} for o in objs]
+            broken = not calls
+        queries = [b for b in calls if b['name'] == 'query_raw_notebook']
+        if (broken and (_OTHER_TOOL.search(getattr(result, 'text', '') or '') or hops_used >= cap)
+                or not broken and (not queries or calls != queries)): return result, receipts
+        history.append({'role': 'assistant', 'content': result.text})
+        if broken or hops_used >= cap:
+            note = '原始记录查询格式无效，请直接依据已有信息作答。' if broken else '原始记录查询已达单轮上限，请直接依据已有信息作答。'
+            history.append({'role': 'user', 'content': f'<tool_response>\n[{note}]\n</tool_response>'})
             return run_step_fn(history), receipts
         for call in queries[:cap - hops_used]:
             hops_used += 1
             try:
                 args = json.loads(call['arguments'])
-                if not isinstance(args,dict) or 'mode' not in args or args.keys()-_PARAMS.keys():
+                if not isinstance(args, dict) or 'mode' not in args or args.keys() - _PARAMS.keys():
                     raise ValueError('Invalid notebook parameters')
                 receipt = notebook.query(workspace_id, before_turn_id=before_turn_id, closure_edges=closure_edges, **args)
             except (TypeError, ValueError, KeyError) as exc:
-                history.append({'role':'user','content':f'<tool_response>\n[查询参数无效：{exc}]\n</tool_response>'})
+                history.append({'role': 'user', 'content': f'<tool_response>\n[查询参数无效：{exc}]\n</tool_response>'})
             else:
                 receipts.append(receipt)
-                history.append({'role':'user','content':f'<tool_response>\n{receipt.formatted_obs}\n</tool_response>'})
+                history.append({'role': 'user', 'content': f'<tool_response>\n{receipt.formatted_obs}\n</tool_response>'})

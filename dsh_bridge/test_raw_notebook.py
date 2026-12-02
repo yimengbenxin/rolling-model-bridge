@@ -145,6 +145,47 @@ class RawSessionNotebookContracts(unittest.TestCase):
         self.assertIn('查询参数无效', histories[1][-1]['content'])
         self.assertIn('已达单轮上限', histories[3][-1]['content'])
 
+    def test_qwen3_json_tool_call_and_truncated_notebook_xml_recovery(self):
+        from dsh_bridge.raw_notebook import NOTEBOOK_TOOL_SCHEMA
+        from dsh_bridge.tool_codec import parse_assistant_output
+
+        self.append('m1', 1, 'user', 'Caroline moved from Sweden in 2019.')
+        json_steps = [
+            ModelResult('<tool_call>\n{"name": "query_raw_notebook", "arguments": {"mode": "search", "phrase": "Caroline"}}\n</tool_call>'),
+            ModelResult('Sweden.'),
+        ]
+        result, receipts = run_notebook_assisted_turn(
+            self.book, workspace_id='workspace-a', before_turn_id=2, closure_edges=(),
+            run_step_fn=lambda _: json_steps.pop(0),
+            parse_output_fn=lambda r: parse_assistant_output(r.text, [NOTEBOOK_TOOL_SCHEMA]),
+        )
+        self.assertEqual(result.text, 'Sweden.')
+        self.assertEqual(len(receipts), 1)
+        self.assertIn('Sweden', receipts[0].formatted_obs)
+
+        trunc_steps = [
+            ModelResult('<tool_call>\n<function=query_raw_notebook>\n<parameter=mode>search'),
+            ModelResult('2019.'),
+        ]
+        seen_hist = []
+        result2, receipts2 = run_notebook_assisted_turn(
+            self.book, workspace_id='workspace-a', before_turn_id=2, closure_edges=(),
+            run_step_fn=lambda h: (seen_hist.append(list(h)), trunc_steps.pop(0))[1],
+            parse_output_fn=lambda r: parse_assistant_output(r.text, [NOTEBOOK_TOOL_SCHEMA]),
+        )
+        self.assertEqual(result2.text, '2019.')
+        self.assertEqual(receipts2, [])
+        self.assertIn('查询格式无效', seen_hist[1][-1]['content'])
+
+        bad_write = ModelResult('<tool_call><function=write>')
+        result3, receipts3 = run_notebook_assisted_turn(
+            self.book, workspace_id='workspace-a', before_turn_id=2, closure_edges=(),
+            run_step_fn=lambda _: bad_write,
+            parse_output_fn=lambda r: parse_assistant_output(r.text, [NOTEBOOK_TOOL_SCHEMA]),
+        )
+        self.assertIs(result3, bad_write)
+        self.assertEqual(receipts3, [])
+
 
 if __name__ == '__main__':
     unittest.main()
