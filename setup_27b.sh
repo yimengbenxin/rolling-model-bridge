@@ -1,7 +1,13 @@
 #!/bin/bash
-# Rolling Parametric Memory Bridge v2.0 Colab 96GB G4 环境准备（全预编译二进制轮子 + 官方 Node 24.22.3 与 @deepseek-ai/dsh@0.2.2-rc.5 本机回环运行时）
+# Single runtime environment authority (colab-setup-env-v2):
+# Inputs: PY (default /content/qwen27b/bin/python), SETUP_NEED_NODE (0|1, default 1), SETUP_INSTALL_FLA (0|1, default 1)
+# Outputs: Python 3.11 venv with torch==2.8.0+cu128, transformers==5.22.2, pyarrow, einops; optional fla==0.6.0; optional Node 24.22.3 + dsh@0.2.2-rc.5
 set -euo pipefail
-PY=/content/qwen27b/bin/python
+
+PY="${PY:-/content/qwen27b/bin/python}"
+VENV_DIR="$(dirname "$(dirname "$PY")")"
+SETUP_NEED_NODE="${SETUP_NEED_NODE:-1}"
+SETUP_INSTALL_FLA="${SETUP_INSTALL_FLA:-1}"
 NODE_DIR=/content/node24
 DSH_DIR=/content/dsh-runtime
 NODE_VER="v24.22.3"
@@ -16,33 +22,42 @@ archive_path() {
   fi
 }
 
-if [ ! -x "$PY" ] || ! "$PY" -c "import torch, transformers, sentencepiece; assert tuple(map(int, transformers.__version__.split('.')[:2])) >= (5, 22)" >/dev/null 2>&1; then
-  pip -q install uv
-  archive_path /content/qwen27b
-  uv venv -q -p 3.11 /content/qwen27b
+command -v uv >/dev/null 2>&1 || pip -q install uv
+if [ ! -x "$PY" ] || ! "$PY" -c "import torch, transformers, sentencepiece, pyarrow, einops; assert tuple(map(int, transformers.__version__.split('.')[:2])) >= (5, 22)" >/dev/null 2>&1; then
+  archive_path "$VENV_DIR"
+  uv venv -q -p 3.11 "$VENV_DIR"
   uv pip install --python "$PY" -q --only-binary :all: torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
   uv pip install --python "$PY" -q --only-binary :all: \
-    transformers==5.22.2 accelerate safetensors tokenizers huggingface_hub hf_transfer sentencepiece pyyaml einops
+    transformers==5.22.2 accelerate safetensors tokenizers huggingface_hub hf_transfer sentencepiece pyyaml einops pyarrow
 fi
-"$PY" -c "import torch, transformers; print('[setup_27b] py ready', torch.__version__, transformers.__version__)"
+"$PY" -c "import torch, transformers, pyarrow; print('[setup_27b] py ready', torch.__version__, transformers.__version__, pyarrow.__version__)"
 
-if [ ! -x "$NODE_DIR/bin/node" ]; then
-  archive_path /content/node24.tar.xz
-  archive_path "$NODE_DIR"
-  curl -fsSL --max-time 120 "$NODE_URL" -o /content/node24.tar.xz
-  echo "${NODE_SHA256}  /content/node24.tar.xz" | sha256sum -c -
-  mkdir -p "$NODE_DIR"
-  tar -xJf /content/node24.tar.xz -C "$NODE_DIR" --strip-components=1
-  archive_path /content/node24.tar.xz
+if [ "$SETUP_INSTALL_FLA" = "1" ]; then
+  if ! "$PY" -c "import fla.ops.gated_delta_rule" >/dev/null 2>&1; then
+    uv pip install --python "$PY" -q --no-deps flash-linear-attention==0.6.0 fla-core==0.6.0
+  fi
+  "$PY" -c "import fla, fla.ops.gated_delta_rule; print('[setup_27b] fla=' + str(fla.__version__))"
 fi
-export PATH="$NODE_DIR/bin:$PATH"
 
-if [ ! -x "$DSH_DIR/node_modules/.bin/dsh" ]; then
-  archive_path "$DSH_DIR"
-  mkdir -p "$DSH_DIR"
-  cat > "$DSH_DIR/package.json" <<'PKG'
+if [ "$SETUP_NEED_NODE" = "1" ]; then
+  if [ ! -x "$NODE_DIR/bin/node" ]; then
+    archive_path /content/node24.tar.xz
+    archive_path "$NODE_DIR"
+    curl -fsSL --max-time 120 "$NODE_URL" -o /content/node24.tar.xz
+    echo "${NODE_SHA256}  /content/node24.tar.xz" | sha256sum -c -
+    mkdir -p "$NODE_DIR"
+    tar -xJf /content/node24.tar.xz -C "$NODE_DIR" --strip-components=1
+    archive_path /content/node24.tar.xz
+  fi
+  export PATH="$NODE_DIR/bin:$PATH"
+
+  if [ ! -x "$DSH_DIR/node_modules/.bin/dsh" ]; then
+    archive_path "$DSH_DIR"
+    mkdir -p "$DSH_DIR"
+    cat > "$DSH_DIR/package.json" <<'PKG'
 {"name":"dsh-local-runtime","private":true,"type":"module","dependencies":{"@deepseek-ai/dsh":"0.2.2-rc.5"}}
 PKG
-  npm install --prefix "$DSH_DIR" --no-audit --no-fund --loglevel=error
+    npm install --prefix "$DSH_DIR" --no-audit --no-fund --loglevel=error
+  fi
+  echo "[setup_27b] node=$(node -v) dsh=$("$DSH_DIR/node_modules/.bin/dsh" --version)"
 fi
-echo "[setup_27b] node=$(node -v) dsh=$("$DSH_DIR/node_modules/.bin/dsh" --version)"

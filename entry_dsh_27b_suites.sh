@@ -17,7 +17,6 @@ mkdir -p /content/out /content/ckpt /content/.trash /content/models "$CAL_DIR"
 exec > >(tee -a /content/out/entry.log) 2>&1
 
 timeout -k 15 1800 bash "$PWD/setup_27b.sh"
-uv pip install --python "$PY" -q flash-linear-attention fla-core >/dev/null 2>&1 || true
 
 if [ ! -f "$MODEL_DIR/.fetch_complete_37561816e66b" ]; then
   timeout -k 15 1800 "$PY" "$PWD/fetch_27b.py" qwen_only
@@ -82,7 +81,7 @@ set +e
   --dsh-runtime "$DSH_RUNTIME_DIR" \
   --plugin-path "$PWD/dsh_bridge/dsh_plugin/index.mjs" \
   --out-dir /content/out/dsh_coding_27b \
-  --suites html-analytics-portal,pelican-bicycle-svg,frontend-kanban-board,voxel-pagoda-garden \
+  --suites "${DSH_SUITES:-html-analytics-portal,pelican-bicycle-svg,frontend-kanban-board,voxel-pagoda-garden}" \
   --skip-chrome
 RC1=$?
 set -e

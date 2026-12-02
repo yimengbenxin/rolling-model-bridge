@@ -1,0 +1,87 @@
+{
+  "benchmark": "LongMemEval-s",
+  "n_questions": 18,
+  "method": "stratified proportional sample across all 6 question_type buckets + abstention from subset_longmemeval_s_sub30.json (seed=42)",
+  "counts": {
+    "single-session-user": 3,
+    "multi-session": 5,
+    "single-session-preference": 1,
+    "temporal-reasoning": 5,
+    "knowledge-update": 3,
+    "single-session-assistant": 1
+  },
+  "questions": [
+    {
+      "question_id": "118b2229",
+      "question_type": "single-session-user"
+    },
+    {
+      "question_id": "15745da0_abs",
+      "question_type": "single-session-user"
+    },
+    {
+      "question_id": "853b0a1d",
+      "question_type": "single-session-user"
+    },
+    {
+      "question_id": "0ea62687",
+      "question_type": "multi-session"
+    },
+    {
+      "question_id": "10d9b85a",
+      "question_type": "multi-session"
+    },
+    {
+      "question_id": "2788b940",
+      "question_type": "multi-session"
+    },
+    {
+      "question_id": "d851d5ba",
+      "question_type": "multi-session"
+    },
+    {
+      "question_id": "gpt4_372c3eed_abs",
+      "question_type": "multi-session"
+    },
+    {
+      "question_id": "195a1a1b",
+      "question_type": "single-session-preference"
+    },
+    {
+      "question_id": "2a1811e2",
+      "question_type": "temporal-reasoning"
+    },
+    {
+      "question_id": "2ebe6c92",
+      "question_type": "temporal-reasoning"
+    },
+    {
+      "question_id": "gpt4_18c2b244",
+      "question_type": "temporal-reasoning"
+    },
+    {
+      "question_id": "gpt4_70e84552_abs",
+      "question_type": "temporal-reasoning"
+    },
+    {
+      "question_id": "gpt4_7ca326fa",
+      "question_type": "temporal-reasoning"
+    },
+    {
+      "question_id": "2698e78f_abs",
+      "question_type": "knowledge-update"
+    },
+    {
+      "question_id": "6a1eabeb",
+      "question_type": "knowledge-update"
+    },
+    {
+      "question_id": "f9e8c073",
+      "question_type": "knowledge-update"
+    },
+    {
+      "question_id": "6ae235be",
+      "question_type": "single-session-assistant"
+    }
+  ]
+}

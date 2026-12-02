@@ -342,46 +342,54 @@ def _mock_structurer_gen(_header: FixedHeader, turn_input: SingleTurnInput) -> s
     raw = turn_input.user_text
     idx = raw.find('{')
     payload = json.loads(raw[idx:]) if idx >= 0 else {'user_text': raw, 'tool_outcomes': []}
-    user_text = str(payload.get('user_text') or '')
-    outcomes = payload.get('tool_outcomes') or []
-    uncertain = any(k in user_text for k in ('也许', '猜测', '可能')) and not any(o.get('ok') for o in outcomes)
-    r_type = '都不是' if uncertain else '充分条件'
-    fwd, bwd = (False, False) if uncertain else (True, False)
-    cred = '不可知' if uncertain else '可信'
-    cleaned = re.sub(r'[（(][^）)]*(?:作废|废弃)[^）)]*[）)]', '', user_text)
+    turn_entries = payload['turns'] if isinstance(payload.get('turns'), list) else [payload]
     items: list[dict] = []
-    for var_name, val in re.findall(r'`?(--[a-zA-Z0-9_-]+)`?\s*(?:[:=]|(?:正式)?(?:更新为|改为|为))\s*`?(#[0-9a-fA-F]{6}|[0-9]+px)`?', cleaned):
-        items.append({
-            'assertion': f'{var_name}: {val}',
-            'conflict_key': f'css_var:{var_name.lower()}',
-            'canonical_value': val,
-            'module': '样式变量',
-            'category': '前端页面',
-            'R': {'type': r_type, 'forward': fwd, 'backward': bwd, 'cause': f'设定 {var_name}', 'conclusion': f'{var_name}: {val}'},
-            'context': {'why_said': '单元测试规范', 'situation': 'test', 'credibility': cred},
-        })
-    for dom_id in re.findall(r'(?<![a-zA-Z0-9])#([a-zA-Z][a-zA-Z0-9_-]{2,40})\b', user_text):
-        if re.fullmatch(r'[0-9a-fA-F]{6}', dom_id):
-            continue
-        items.append({
-            'assertion': f'必需组件ID #{dom_id}',
-            'conflict_key': f'dom_id:#{dom_id.lower()}',
-            'canonical_value': f'#{dom_id}',
-            'module': '页面结构',
-            'category': '前端页面',
-            'R': {'type': r_type, 'forward': fwd, 'backward': bwd, 'cause': f'组件 #{dom_id}', 'conclusion': f'#{dom_id}'},
-            'context': {'why_said': '单元测试规范', 'situation': 'test', 'credibility': cred},
-        })
-    if not items:
-        items.append({
-            'assertion': user_text[:80] or '规则记录',
-            'conflict_key': 'general_rule',
-            'canonical_value': user_text[:40] or 'ok',
-            'module': '页面规范',
-            'category': '前端页面',
-            'R': {'type': r_type, 'forward': fwd, 'backward': bwd, 'cause': '单元测试', 'conclusion': user_text[:40] or 'ok'},
-            'context': {'why_said': '单元测试规范', 'situation': 'test', 'credibility': cred},
-        })
+    for entry in turn_entries:
+        user_text = str(entry.get('user_text') or '')
+        outcomes = entry.get('tool_outcomes') or []
+        tid = entry.get('turn_id')
+        uncertain = any(k in user_text for k in ('也许', '猜测', '可能')) and not any(o.get('ok') for o in outcomes)
+        r_type = '都不是' if uncertain else '充分条件'
+        fwd, bwd = (False, False) if uncertain else (True, False)
+        cred = '不可知' if uncertain else '可信'
+        cleaned = re.sub(r'[（(][^）)]*(?:作废|废弃)[^）)]*[）)]', '', user_text)
+        t_items: list[dict] = []
+        for var_name, val in re.findall(r'`?(--[a-zA-Z0-9_-]+)`?\s*(?:[:=]|(?:正式)?(?:更新为|改为|为))\s*`?(#[0-9a-fA-F]{6}|[0-9]+px)`?', cleaned):
+            t_items.append({
+                'turn_id': tid,
+                'assertion': f'{var_name}: {val}',
+                'conflict_key': f'css_var:{var_name.lower()}',
+                'canonical_value': val,
+                'module': '样式变量',
+                'category': '前端页面',
+                'R': {'type': r_type, 'forward': fwd, 'backward': bwd, 'cause': f'设定 {var_name}', 'conclusion': f'{var_name}: {val}'},
+                'context': {'why_said': '单元测试规范', 'situation': 'test', 'credibility': cred},
+            })
+        for dom_id in re.findall(r'(?<![a-zA-Z0-9])#([a-zA-Z][a-zA-Z0-9_-]{2,40})\b', user_text):
+            if re.fullmatch(r'[0-9a-fA-F]{6}', dom_id):
+                continue
+            t_items.append({
+                'turn_id': tid,
+                'assertion': f'必需组件ID #{dom_id}',
+                'conflict_key': f'dom_id:#{dom_id.lower()}',
+                'canonical_value': f'#{dom_id}',
+                'module': '页面结构',
+                'category': '前端页面',
+                'R': {'type': r_type, 'forward': fwd, 'backward': bwd, 'cause': f'组件 #{dom_id}', 'conclusion': f'#{dom_id}'},
+                'context': {'why_said': '单元测试规范', 'situation': 'test', 'credibility': cred},
+            })
+        if not t_items:
+            t_items.append({
+                'turn_id': tid,
+                'assertion': user_text[:80] or '规则记录',
+                'conflict_key': 'general_rule',
+                'canonical_value': user_text[:40] or 'ok',
+                'module': '页面规范',
+                'category': '前端页面',
+                'R': {'type': r_type, 'forward': fwd, 'backward': bwd, 'cause': '单元测试', 'conclusion': user_text[:40] or 'ok'},
+                'context': {'why_said': '单元测试规范', 'situation': 'test', 'credibility': cred},
+            })
+        items.extend(t_items)
     return json.dumps({'items': items}, ensure_ascii=False)
 
 
@@ -470,7 +478,8 @@ class StaticArchitectureContracts(unittest.TestCase):
             self.assertNotIn(forbidden, entry_src)
         self.assertIn("'auth_enabled'", entry_src)
         self.assertIn('export DSH_BRIDGE_TOKEN', entry_src)
-        self.assertIn('flash-linear-attention', entry_src)
+        self.assertIn('setup_27b.sh', entry_src)
+        self.assertNotIn('uv pip install', entry_src)
 
     def test_zero_private_rolling_imports_or_attr_access_and_rule0_clean(self):
         pkg_dir = _EXP_ROOT / 'dsh_bridge'
@@ -757,6 +766,21 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertFalse(by_key['css_var:--helper-bg'].tool_receipt['verified'])
         self.assertEqual(by_key['constraint:theme_reuse'].value_form, 'causal_clause_graph')
         self.assertEqual(by_key['constraint:theme_reuse'].structured_payload['canonical_action']['target_text'], '')
+
+        window_prompts: list[str] = []
+        win_events, _ = structure_completed_turns(
+            [
+                {'turn_id': 11, 'msg_id': 'm11', 'speaker_ref': 'Alice', 'timestamp': '2026-12-01T10:00:00+00:00',
+                 'user_text': '设置 --nav-fg: #112233', 'assistant_text': '', 'tool_outcomes': []},
+                {'turn_id': 12, 'msg_id': 'm12', 'speaker_ref': 'Bob', 'timestamp': '2026-12-01T10:05:00+00:00',
+                 'user_text': '设置 --nav-bg: #445566', 'assistant_text': '', 'tool_outcomes': []},
+            ],
+            workspace_id='ws-win',
+            generate_fn=lambda hdr, inp: (window_prompts.append(inp.user_text) or _mock_structurer_gen(hdr, inp)),
+        )
+        self.assertEqual(len(window_prompts), 1)
+        self.assertEqual([(e.turn_id, e.source_msg_id, e.speaker_ref) for e in win_events],
+                         [(11, 'm11', 'Alice'), (12, 'm12', 'Bob')])
 
     def test_dim2_leakage_rejected(self):
         _, dim2 = build_rolling_suites()

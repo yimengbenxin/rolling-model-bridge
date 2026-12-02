@@ -1,5 +1,5 @@
 #!/bin/bash
-# ModelBridge-v2 Colab Qwen3.8-27B 双模服务端启动脚本（standard 272k 原生自动压缩 + rolling bridge 真实前缀缓存 + Bearer 鉴权 + VM loopback）
+# Rolling Parametric Memory Bridge v2.0 Colab Qwen3.8-27B 双模服务端启动脚本（standard 272k 原生自动压缩 + rolling bridge 真实前缀缓存 + Bearer 鉴权 + VM loopback）
 set -euo pipefail
 unset PYTORCH_CUDA_ALLOC_CONF
 export NVIDIA_TF32_OVERRIDE=0
@@ -39,7 +39,6 @@ if [ ! -f "$SETUP_SCRIPT" ]; then
 fi
 echo "[dsh-27b] $(date -Iseconds) stage 0: setup Qwen3.8-27B runtime via $SETUP_SCRIPT"
 timeout -k 15 1800 bash "$SETUP_SCRIPT"
-uv pip install --python "$PY" -q --only-binary :all: flash-linear-attention >/dev/null 2>&1 || true
 
 if [ ! -f "$MODEL_DIR/.fetch_complete_37561816e66b" ]; then
   if [ ! -f "$FETCH_SCRIPT" ]; then

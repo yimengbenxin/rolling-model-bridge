@@ -17,7 +17,6 @@ mkdir -p /content/out /content/ckpt /content/.trash /content/models "$CAL_DIR"
 exec > >(tee -a /content/out/entry.log) 2>&1
 
 timeout -k 15 1800 bash "$PWD/setup_27b.sh"
-uv pip install --python "$PY" -q flash-linear-attention fla-core >/dev/null 2>&1 || true
 
 if [ ! -f "$MODEL_DIR/.fetch_complete_37561816e66b" ]; then
   timeout -k 15 1800 "$PY" "$PWD/fetch_27b.py" qwen_only
@@ -76,13 +75,21 @@ for _ in $(seq 1 450); do
 done
 [ -n "$HEALTH_JSON" ] || exit 1
 
+LONGMEM_ARM="${LONGMEM_ARMS:-standard,bridge}"
+[ "$LONGMEM_ARM" = "standard,bridge" ] && LONGMEM_ARM="all"
+EXTRA_LM_ARGS=()
+if [ "$LONGMEM_ARM" = "bridge" ]; then
+  EXTRA_LM_ARGS+=(--compaction-turns "${COMPACTION_TURNS:-3,5,7,9,11,13,15,17,19,21,23,25}")
+fi
+
 set +e
 "$PY" -B -m dsh_bridge.longmem_272k_bench \
   --server-url "http://127.0.0.1:${PORT}" \
   --dsh-runtime "$DSH_RUNTIME_DIR" \
   --plugin-path "$PWD/dsh_bridge/dsh_plugin/index.mjs" \
   --out-dir /content/out/longmem_272k_27b \
-  --arm all \
+  --arm "$LONGMEM_ARM" \
+  "${EXTRA_LM_ARGS[@]}" \
   --context-limit "$MAX_CONTEXT_TOKENS" \
   --target-compactions 12 \
   --paraphrase-probes "$PWD/paraphrase_blind_272k.json" \

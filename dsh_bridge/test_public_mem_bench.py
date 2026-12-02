@@ -333,6 +333,8 @@ class PublicRunContracts(WorkspaceCase):
             calls.clear()
             self.assertEqual([len(p['bridge_delta_turns']) for route, p, _ in first_calls if route == 'bridge/ingest'],
                              [8, 8, 8, 3])
+            self.assertEqual([p['prewarm_notebook'] for route, p, _ in first_calls if route == 'bridge/ingest'],
+                             [False, False, False, True])
             self.assertEqual([c.kwargs['top_k'] for c in select.call_args_list], [8, 24])
             std_payloads = [p for route, p, _ in first_calls if route == 'standard/stream']
             prompt = 'Current Date: 2023/05/30 (Tue) 23:40\nWhat year was it?'

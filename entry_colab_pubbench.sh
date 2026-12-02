@@ -127,22 +127,10 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   esac
 fi
 
-echo "[pubbench] $(date -Iseconds) stage 0: ensuring Python 3.11 + torch 2.8.0 + transformers 5.22.2 + pyarrow"
-if [ ! -x "$PY" ] || ! "$PY" -c "import torch, transformers, sentencepiece; assert tuple(map(int, transformers.__version__.split('.')[:2])) >= (5, 22)" >/dev/null 2>&1; then
-  pip -q install uv
-  archive_if_exists /content/qwen27b
-  uv venv -q -p 3.11 /content/qwen27b
-  uv pip install --python "$PY" -q --only-binary :all: torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
-  uv pip install --python "$PY" -q --only-binary :all: \
-    transformers==5.22.2 accelerate safetensors tokenizers huggingface_hub hf_transfer sentencepiece pyyaml einops pyarrow
-elif ! "$PY" -c "import pyarrow" >/dev/null 2>&1; then
-  command -v uv >/dev/null 2>&1 || pip -q install uv
-  uv pip install --python "$PY" -q --only-binary :all: pyarrow
-fi
-if [ "$MODEL_TAG" = "27b" ]; then
-  uv pip install --python "$PY" -q flash-linear-attention fla-core >/dev/null 2>&1 || true
-fi
-"$PY" -c "import torch, transformers, pyarrow; print('[pubbench] py ready', torch.__version__, transformers.__version__, pyarrow.__version__)"
+SETUP_FLA=0
+[ "$MODEL_TAG" = "27b" ] && SETUP_FLA=1
+echo "[pubbench] $(date -Iseconds) stage 0: provisioning runtime via setup_27b.sh (fla=${SETUP_FLA})"
+PY="$PY" SETUP_NEED_NODE=0 SETUP_INSTALL_FLA="$SETUP_FLA" timeout -k 15 1800 bash "$PWD/setup_27b.sh"
 
 if [ ! -f "$MODEL_DIR/$MODEL_SENTINEL" ]; then
   echo "[pubbench] $(date -Iseconds) stage 1a: fetching ${HF_MODEL_REPO}@${HF_MODEL_REV}"
@@ -176,7 +164,7 @@ fi
 
 PUB_MAX_TOKENS="${PUB_MAX_TOKENS:-256}"
 PUB_MAX_CONTEXT_CHARS="${PUB_MAX_CONTEXT_CHARS:-800000}"
-PUB_FETCH_TARGETS="${PUB_FETCH_TARGETS:-$FETCH_TARGET}"
+PUB_FETCH_TARGETS="${PUB_FETCH_TARGETS-$FETCH_TARGET}"
 
 if [ -n "$PUB_FETCH_TARGETS" ]; then
   PERSONA_SUBSET_ARG="$ASSETS_DIR/subset_persona_mem_v2_128k_40.json"
@@ -202,7 +190,6 @@ if [ ! -f "$CAL_DIR/provider_cal.pt" ] || [ ! -f "$CAL_DIR/provider_cal_manifest
     --out-dir "$CAL_DIR" \
     --cuda-memory-fraction "$CAL_MEM_FRACTION"
 fi
-cp "$CAL_DIR/provider_cal.pt" "/content/out/provider_cal_${MODEL_TAG}_v10.pt"
 cp "$CAL_DIR/provider_cal_manifest.json" "/content/out/provider_cal_${MODEL_TAG}_v10_manifest.json"
 
 if [ "$RUN_ARENA" = "1" ]; then
@@ -414,6 +401,7 @@ run_one_bench() {
     --num-shards "$t_nshards"
     --max-tokens "$t_max_tok"
     --max-context-chars "$PUB_MAX_CONTEXT_CHARS"
+    --ingest-batch-size "${PUB_INGEST_BATCH_SIZE:-64}"
   )
   if [ -n "$t_data" ]; then
     args+=(--data-path "$t_data")

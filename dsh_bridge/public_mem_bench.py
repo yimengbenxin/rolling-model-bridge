@@ -298,11 +298,12 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
                          subset_ids_path: Path | None = None, limit_corpora: int | None = None,
                          shard_index: int = 0, num_shards: int = 1, max_tokens: int = 256,
                          max_context_chars: int = 800000, t4_char_budget: int = 120000,
-                         timeout_s: float = 600.0, legacy_cat5_hint: bool = False) -> dict[str, Any]:
+                         timeout_s: float = 600.0, legacy_cat5_hint: bool = False,
+                         ingest_batch_size: int = 8) -> dict[str, Any]:
     if not arms or set(arms) - set(SUPPORTED_ARMS) or len(set(arms)) != len(arms):
         raise ValueError('Expected a nonempty set of supported arms')
-    if not 0 <= shard_index < num_shards or min(max_tokens, max_context_chars, t4_char_budget) < 1:
-        raise ValueError('Invalid shard index, shard count, or token/context budget')
+    if not 0 <= shard_index < num_shards or min(max_tokens, max_context_chars, t4_char_budget, ingest_batch_size) < 1:
+        raise ValueError('Invalid shard index, shard count, or token/context/ingest budget')
     subset = _parse_subset_ids(_read_json(subset_ids_path)) if subset_ids_path is not None else None
     if bench == 'otome_chatter':
         build_rolling_suites()
@@ -375,11 +376,11 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
                      assistant_text='', tool_outcomes=[])
                 for i, (ts, text) in enumerate(corpus.chunks, 1)
             ]
-            for start in range(0, max(1, len(turns)), 8):
+            for start in range(0, max(1, len(turns)), ingest_batch_size):
                 receipt = post('bridge/ingest', dict(
                     session_id=session_id, workspace_id=session_id, system=_SYSTEM,
-                    prewarm_notebook='bridge_notebook' in pending_arms,
-                    prior_turn_history_chars=0, bridge_delta_turns=turns[start:start + 8],
+                    prewarm_notebook=('bridge_notebook' in pending_arms) and (start + ingest_batch_size >= len(turns)),
+                    prior_turn_history_chars=0, bridge_delta_turns=turns[start:start + ingest_batch_size],
                 ))['raw_json']
                 active = receipt['addressable_rendered'] if 'addressable_rendered' in receipt else receipt['active_rendered']
                 run_ingest_ms += receipt['structurer_ms'] + receipt['bridge_compile_ms']
@@ -614,6 +615,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--max-tokens', type=int, default=256)
     parser.add_argument('--max-context-chars', type=int, default=800000)
     parser.add_argument('--t4-char-budget', type=int, default=120000)
+    parser.add_argument('--ingest-batch-size', type=int, default=8)
     parser.add_argument('--legacy-cat5-hint', action='store_true')
     parser.add_argument('--timeout-s', type=float, default=600.0)
     parser.add_argument('--max-drop', type=float, default=0.05)
@@ -655,7 +657,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arms=tuple(arm.strip() for arm in args.arms.split(',')), auth_token=token,
                 subset_ids_path=args.subset_ids, limit_corpora=args.limit_corpora, shard_index=args.shard_index,
                 num_shards=args.num_shards, max_tokens=args.max_tokens, max_context_chars=args.max_context_chars,
-                t4_char_budget=args.t4_char_budget, timeout_s=args.timeout_s, legacy_cat5_hint=args.legacy_cat5_hint)
+                t4_char_budget=args.t4_char_budget, timeout_s=args.timeout_s, legacy_cat5_hint=args.legacy_cat5_hint,
+                ingest_batch_size=args.ingest_batch_size)
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
         message = str(exc).replace(token, '[redacted]') if token else str(exc)
         print(f'[public_mem_bench] {message}', file=sys.stderr)

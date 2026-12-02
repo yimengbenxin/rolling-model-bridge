@@ -92,6 +92,7 @@ STRUCTURER_HEADER = FixedHeader(
         'Provide subject_id (who the proposition is about, preserving exact names and using speaker_ref for self-reference), '
         'value_form (verbatim_symbol, causal_clause_graph, or persona_register), and epistemic_state '
         '(confirmed for stated facts, candidate for proposals, unknowable for insufficient evidence). '
+        'When given a "turns" list of consecutive dialogue turns, include "turn_id" on each item matching the turn where it was stated. '
         'Preserve the exact source_clause, including any uncertainty markers. Use persona_register for habitual '
         'address or interpersonal register, including standalone phatic utterances. '
         'Provide normalized conflict_key, canonical_value (the complete value), entity_cue (subject without the value), '
@@ -413,8 +414,62 @@ def _build_extractor_prompt(turn: dict[str, Any], workspace_id: str, user_text: 
     )
 
 
+_BLOCK_CHAR_LIMIT = 2400
+
+
+def _build_window_extractor_prompt(window: Sequence[dict[str, Any]], workspace_id: str) -> str:
+    payload = {
+        'workspace_id': workspace_id,
+        'turns': [
+            {
+                'turn_id': pt['turn_id'],
+                'timestamp': pt['raw_timestamp'],
+                'speaker_ref': pt['speaker'],
+                'subject_id': pt['explicit_subject'],
+                'role': pt['role'],
+                'source_kind': pt['source_kind'],
+                'user_text': pt['user_text'],
+                'assistant_text': pt['assistant_text'],
+            }
+            for pt in window
+        ],
+    }
+    return (
+        'Extract all durable propositions from these consecutive dialogue turns as strict JSON '
+        '(set "turn_id" on each item to the turn_id where it was stated):\n'
+        + json.dumps(payload, ensure_ascii=False)
+    )
+
+
+def _resolve_window_item_index(
+    item: dict[str, Any],
+    window: Sequence[dict[str, Any]],
+    tid_to_idx: dict[int, int],
+) -> int:
+    raw_tid = item.get('turn_id')
+    if raw_tid is not None and not isinstance(raw_tid, bool):
+        try:
+            mapped = tid_to_idx.get(int(raw_tid))
+            if mapped is not None:
+                return mapped
+        except (TypeError, ValueError):
+            pass
+    src_clause = str(item.get('source_clause') or '').strip()
+    if src_clause:
+        for idx in range(len(window) - 1, -1, -1):
+            if src_clause in window[idx]['user_text'] or src_clause in window[idx]['assistant_text']:
+                return idx
+    probe = str(item.get('canonical_value') or item.get('assertion') or '').strip()
+    if probe:
+        for idx in range(len(window) - 1, -1, -1):
+            combined = ' '.join(f"{window[idx]['user_text']} {window[idx]['assistant_text']}".split())
+            if combined and check_or_strip_target_leakage(combined, probe):
+                return idx
+    return len(window) - 1
+
+
 def _blocks(text: str):
-    limit = 2400
+    limit = _BLOCK_CHAR_LIMIT
     block = overlap = ''
     units = [seg for line in text.splitlines(keepends=True)
              for seg in re.split(r'(?<=[。！？!?])\s*|(?<=\.)(?=\s+)', line) if seg]
@@ -478,6 +533,7 @@ def structure_completed_turns(
     now_utc = datetime.now(timezone.utc)
     ingest_seq = 0
 
+    prepared: list[dict[str, Any]] = []
     for idx, turn in enumerate(turns):
         if not isinstance(turn, dict):
             continue
@@ -500,35 +556,111 @@ def structure_completed_turns(
         seen_files = _extract_basenames(tool_outcomes, user_text, assistant_text, known_files=seen_files)
         if not user_text and not assistant_text and not tool_outcomes:
             continue
-
         utterance = ' '.join((user_text or assistant_text).split())
         other_text = assistant_text if user_text else ''
-        atomic = (utterance and source_kind == 'text' and not tool_outcomes and
-                  not _PHATIC_BLOCK_RE.search(user_text or assistant_text) and
-                  len([clause for clause in _CLAUSE_RE.split(user_text or assistant_text) if clause.strip()]) == 1)
-        cache_key = (workspace, speaker)
-        auxiliary = (other_text, explicit_subject, role)
-        entry = phatic_cache.get(cache_key, {}).get(utterance) if phatic_cache is not None and atomic else None
-        cached = entry['item'] if entry and entry['auxiliary'] == auxiliary else None
-        if cached is not None:
-            extracted = [(cached, user_text, assistant_text)]
+        atomic = bool(
+            utterance and source_kind == 'text' and not tool_outcomes
+            and not _PHATIC_BLOCK_RE.search(user_text or assistant_text)
+            and len([clause for clause in _CLAUSE_RE.split(user_text or assistant_text) if clause.strip()]) == 1
+        )
+        char_cost = len(user_text) + len(assistant_text) + 64
+        prepared.append({
+            'turn': turn, 'turn_id': turn_id, 'dim_tag': dim_tag, 'role': role,
+            'raw_timestamp': turn.get('timestamp'), 'ts': ts,
+            'user_text': user_text, 'assistant_text': assistant_text,
+            'speaker': speaker, 'explicit_subject': explicit_subject,
+            'source_msg_id': source_msg_id, 'source_kind': source_kind,
+            'tool_outcomes': tool_outcomes, 'tool_succeeded': tool_succeeded,
+            'seen_files': list(seen_files), 'utterance': utterance,
+            'auxiliary': (other_text, explicit_subject, role),
+            'cache_key': (workspace, speaker), 'atomic': atomic,
+            'windowable': phatic_cache is None and not tool_outcomes and char_cost <= _BLOCK_CHAR_LIMIT,
+            'char_cost': char_cost,
+        })
+
+    windows: list[list[dict[str, Any]]] = []
+    cur_win: list[dict[str, Any]] = []
+    cur_chars = 0
+    for pt in prepared:
+        if not pt['windowable']:
+            if cur_win:
+                windows.append(cur_win)
+                cur_win, cur_chars = [], 0
+            windows.append([pt])
+            continue
+        if cur_win and cur_chars + pt['char_cost'] > _BLOCK_CHAR_LIMIT:
+            windows.append(cur_win)
+            cur_win, cur_chars = [], 0
+        cur_win.append(pt)
+        cur_chars += pt['char_cost']
+    if cur_win:
+        windows.append(cur_win)
+
+    turn_extractions: list[tuple[dict[str, Any], list[tuple[dict[str, Any], str, str]], Any]] = []
+    for win in windows:
+        if len(win) == 1:
+            pt = win[0]
+            entry = (
+                phatic_cache.get(pt['cache_key'], {}).get(pt['utterance'])
+                if phatic_cache is not None and pt['atomic'] else None
+            )
+            cached = entry['item'] if entry and entry['auxiliary'] == pt['auxiliary'] else None
+            if cached is not None:
+                extracted = [(cached, pt['user_text'], pt['assistant_text'])]
+            else:
+                extracted = []
+                for block_id, (user_block, assistant_block) in enumerate(
+                    zip_longest(_blocks(pt['user_text']), _blocks(pt['assistant_text']), fillvalue=''), 1,
+                ):
+                    prompt = _build_extractor_prompt(pt['turn'], workspace, user_block, assistant_block)
+                    items = _parse_llm_json(generate_fn(STRUCTURER_HEADER, SingleTurnInput(user_text=prompt)))
+                    if items is None:
+                        _LOG.warning('Structurer returned invalid JSON (turn=%d, segment=%d)', pt['turn_id'], block_id)
+                        pt['atomic'] = False
+                        raw_fallback = ' '.join(s.strip() for s in (user_block, assistant_block) if s.strip())
+                        items = ([{'assertion': raw_fallback, 'epistemic_state': 'unknowable',
+                                   'value_form': 'causal_clause_graph',
+                                   'R': {'type': '都不是', 'forward': False, 'backward': False,
+                                         'cause': '证据不足', 'conclusion': _sanitize_assertion(raw_fallback)}}]
+                                 if raw_fallback else [])
+                    extracted.extend((item, user_block, assistant_block) for item in items)
+            turn_extractions.append((pt, extracted, cached))
         else:
-            extracted = []
-            for block_id, (user_block, assistant_block) in enumerate(
-                zip_longest(_blocks(user_text), _blocks(assistant_text), fillvalue=''), 1,
-            ):
-                prompt = _build_extractor_prompt(turn, workspace, user_block, assistant_block)
-                items = _parse_llm_json(generate_fn(STRUCTURER_HEADER, SingleTurnInput(user_text=prompt)))
-                if items is None:
-                    _LOG.warning('Structurer returned invalid JSON (turn=%d, segment=%d)', turn_id, block_id)
-                    atomic = False
-                    raw_fallback = ' '.join(s.strip() for s in (user_block, assistant_block) if s.strip())
-                    items = ([{'assertion': raw_fallback, 'epistemic_state': 'unknowable',
-                               'value_form': 'causal_clause_graph',
-                               'R': {'type': '都不是', 'forward': False, 'backward': False,
-                                     'cause': '证据不足', 'conclusion': _sanitize_assertion(raw_fallback)}}]
-                             if raw_fallback else [])
-                extracted.extend((item, user_block, assistant_block) for item in items)
+            prompt = _build_window_extractor_prompt(win, workspace)
+            items = _parse_llm_json(generate_fn(STRUCTURER_HEADER, SingleTurnInput(user_text=prompt)))
+            by_idx: dict[int, list[tuple[dict[str, Any], str, str]]] = {i: [] for i in range(len(win))}
+            if items is None:
+                _LOG.warning('Structurer returned invalid JSON (window turns %d..%d)', win[0]['turn_id'], win[-1]['turn_id'])
+                for i, pt in enumerate(win):
+                    pt['atomic'] = False
+                    raw_fallback = ' '.join(s.strip() for s in (pt['user_text'], pt['assistant_text']) if s.strip())
+                    if raw_fallback:
+                        by_idx[i].append(({
+                            'assertion': raw_fallback, 'epistemic_state': 'unknowable',
+                            'value_form': 'causal_clause_graph',
+                            'R': {'type': '都不是', 'forward': False, 'backward': False,
+                                  'cause': '证据不足', 'conclusion': _sanitize_assertion(raw_fallback)},
+                        }, pt['user_text'], pt['assistant_text']))
+            else:
+                tid_counts: dict[int, int] = {}
+                for pt in win:
+                    tid_counts[pt['turn_id']] = tid_counts.get(pt['turn_id'], 0) + 1
+                tid_to_idx = {pt['turn_id']: i for i, pt in enumerate(win) if tid_counts[pt['turn_id']] == 1}
+                for item in items:
+                    target_i = _resolve_window_item_index(item, win, tid_to_idx)
+                    by_idx[target_i].append((item, win[target_i]['user_text'], win[target_i]['assistant_text']))
+            for i, pt in enumerate(win):
+                turn_extractions.append((pt, by_idx[i], None))
+
+    for pt, extracted, cached in turn_extractions:
+        turn = pt['turn']
+        turn_id, dim_tag, role = pt['turn_id'], pt['dim_tag'], pt['role']
+        user_text, assistant_text = pt['user_text'], pt['assistant_text']
+        speaker, explicit_subject = pt['speaker'], pt['explicit_subject']
+        source_msg_id, source_kind = pt['source_msg_id'], pt['source_kind']
+        tool_outcomes, tool_succeeded = pt['tool_outcomes'], pt['tool_succeeded']
+        ts, seen_files, atomic = pt['ts'], pt['seen_files'], pt['atomic']
+        cache_key, utterance, auxiliary = pt['cache_key'], pt['utterance'], pt['auxiliary']
 
         emitted: dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
         for item, user_block, assistant_block in extracted:
