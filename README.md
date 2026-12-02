@@ -5,6 +5,7 @@
 
 **Title / 论文与项目名称:** *Rolling Parametric Memory Bridge (Model Bridge)* / 《滚动参数记忆桥（模型桥）》（Version 2.0）  
 **Author / 作者:** Yichun Wen (文乙纯, Independent Researcher, First Author)  
+**Contact / 学术联系邮箱:** [a386662619@gmail.com](mailto:a386662619@gmail.com)  
 **Preprint Concept DOI (All Versions):** [https://doi.org/10.5281/zenodo.24688731](https://doi.org/10.5281/zenodo.24688731)  
 **Version 1.0 DOI:** [https://doi.org/10.5281/zenodo.24688732](https://doi.org/10.5281/zenodo.24688732)  
 **Repository:** `https://github.com/yimengbenxin/rolling-model-bridge`
