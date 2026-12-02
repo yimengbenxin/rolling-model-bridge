@@ -70,11 +70,11 @@ from urllib.parse import parse_qs, urlsplit
 import torch
 
 from rolling.base_adapter import BaseAdapterConfig, QwenRollingAdapter
-from rolling.ec_gate import ConformalThreshold, ECGate, GateCalibrationConfig, GateKeyBank, GateLatchState
+from rolling.ec_gate import ConformalThreshold, ECGate, GateCalibrationConfig, GateKeyBank, GateLatchState, parse_gate_action
 from rolling.provider_calibrator import ProviderCalibrationArtifact, load_calibration_artifact
 from rolling.sandbox_suites import assert_no_dim2_leakage, build_rolling_suites
 from rolling.session_runner import AdapterForwardResult, FixedHeader, SessionRunner, SingleTurnInput
-from rolling.state_engine import RollingBridgeState, step_update_batch
+from rolling.state_engine import RollingBridgeState, check_or_strip_target_leakage, step_update_batch
 from slot.data import parse_utc_interval_ns
 from rolling.value_routes import (
     ByteLedger,
@@ -351,6 +351,9 @@ def _build_result_event(
 DEFAULT_STRUCTURER_MAX_TOKENS = 4096
 
 
+_SUITES_WARMED = False
+
+
 class BridgeServerRuntime:
     """In-process runtime coordinating QwenRollingAdapter, real-header ECGate, and per-session BridgeState."""
 
@@ -366,7 +369,10 @@ class BridgeServerRuntime:
         max_context_tokens: int = 272000,
         auth_token: str | None = None,
     ):
-        build_rolling_suites()
+        global _SUITES_WARMED
+        if not _SUITES_WARMED:
+            build_rolling_suites()
+            _SUITES_WARMED = True
         self.adapter = adapter
         self.geometry = adapter.geometry
         if calibration is None and calibration_path is not None:
@@ -690,8 +696,26 @@ class BridgeServerRuntime:
             return result, ledger, len(units_d)
 
         gate, bank, threshold = self._align_gate_to_header(session, header)
+        prior_released: set[str] = set()
+        intra_turn_obs = [
+            text for m in (*extra_messages, {'role': 'user', 'content': turn_input.user_text})
+            if (m.get('role') == 'assistant' or str(m.get('content') or '').lstrip().startswith('<tool_response>'))
+            and (text := str(m.get('content') or '').strip())
+        ]
+        if intra_turn_obs:
+            observed_text = '\n'.join(intra_turn_obs)
+            for uid, unit in units_d.items():
+                info = bank.unit_info.get(uid)
+                target = parse_gate_action(info).target_text.strip() if info else ''
+                if target and 'token_ids' in unit.payload and (
+                    check_or_strip_target_leakage(observed_text, target)
+                    or (len(target) > 1 and target[0] == '#' and check_or_strip_target_leakage(observed_text, target[1:]))
+                ):
+                    prior_released.add(uid)
+        prior_pos = {uid: max(len(units_d[uid].payload['token_ids']), len(units_d[uid].payload.get('spaced_token_ids', ())))
+                     for uid in prior_released}
         latch = GateLatchState({})
-        cursor = PrefixCursorState({})
+        cursor = PrefixCursorState(prior_pos, wrapped=frozenset(prior_released))
         gains: dict[str, float] = {}
         hedged: frozenset[str] = frozenset()
         has_constructive_tools = any(f'"name": "{name}"' in header.tools_json for name in _CONSTRUCTIVE_TOOLS)
@@ -740,6 +764,8 @@ class BridgeServerRuntime:
                     gains = {}
                     return gains
                 was_constructive = segment == 'CONSTRUCTIVE_PAYLOAD'
+                if was_suppressed_all and segment == 'CONSTRUCTIVE_PAYLOAD':
+                    pending_frame.clear()
                 if was_suppressed_all and not pending_frame:
                     whitespace = True
                 else:
@@ -755,7 +781,8 @@ class BridgeServerRuntime:
                                       h_user_seq=h_user_override if h_user_override is not None else h_user_seq,
                                       has_generated=bool(ids), query_text=human_text)
             if decision.locked_uid != latch.locked_uid:
-                cursor = PrefixCursorState({}, released=cursor.released)
+                kept_pos = {u: p for u, p in cursor.positions.items() if u in prior_released}
+                cursor = PrefixCursorState(kept_pos, released=cursor.released, wrapped=cursor.wrapped | frozenset(prior_released))
                 if ids and decision.locked_uid is None and decision.active_queue and not whitespace:
                     nxt = decision.active_queue[0]
                     if nxt in units_d:

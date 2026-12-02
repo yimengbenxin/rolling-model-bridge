@@ -9,6 +9,7 @@ from email.utils import parsedate_to_datetime
 from itertools import zip_longest
 import json
 import logging
+from math import ceil
 from pathlib import Path
 import re
 from time import perf_counter
@@ -33,6 +34,9 @@ _PROTOCOL_WRAP_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _NON_LEXICAL_PREFIXES = ('constraint:', 'layout:', 'interaction:', 'offline_policy', 'taboo', 'format:')
+_LEXICAL_KEY_PREFIXES = ('css_var:', 'const:', 'dom_id:', 'fact:')
+_IDENT_KEY_PREFIXES = ('css_var:', 'const:', 'dom_id:')
+_IDENT_TOKEN_RE = re.compile(r'^[#.]?[A-Za-z0-9_./:-]+$')
 _FILE_NAME_RE = re.compile(r'\b([a-zA-Z0-9_-]+\.(?:html|css|js|mjs|ts|tsx|jsx|svg|json))\b')
 _UNCERTAIN_RE = re.compile(
     r'也许|可能|猜测|不确定|暂不确定|未验证|待确认|不可知|\b(?:maybe|perhaps|guess|uncertain|unverified|probably)\b',
@@ -420,6 +424,7 @@ def _build_extractor_prompt(turn: dict[str, Any], workspace_id: str, user_text: 
 
 
 _BLOCK_CHAR_LIMIT = 2400
+_MAX_SINGLE_TURN_BLOCK_CHARS = 96000
 
 
 def _build_window_extractor_prompt(window: Sequence[dict[str, Any]], workspace_id: str) -> str:
@@ -474,7 +479,7 @@ def _resolve_window_item_index(
 
 
 def _blocks(text: str):
-    limit = _BLOCK_CHAR_LIMIT
+    limit = min(_MAX_SINGLE_TURN_BLOCK_CHARS, max(_BLOCK_CHAR_LIMIT, ceil(len(text) / 3)))
     block = overlap = ''
     units = [seg for line in text.splitlines(keepends=True)
              for seg in re.split(r'(?<=[。！？!?])\s*|(?<=\.)(?=\s+)', line) if seg]
@@ -684,8 +689,13 @@ def structure_completed_turns(
                 dom_ident = '#' + conflict_key.split(':', 1)[1].lstrip('#')
                 if any(ch in canonical_value for ch in '<>` ') or not canonical_value.startswith('#'):
                     canonical_value = dom_ident
-            elif conflict_key.startswith(('css_var:', 'const:')) or conflict_key == 'target_file':
-                canonical_value = canonical_value.strip('`').strip() or canonical_value
+            elif conflict_key.startswith(_IDENT_KEY_PREFIXES) or conflict_key == 'target_file':
+                cleaned_val = canonical_value.strip('`').strip()
+                head_tok = cleaned_val.split()[0].rstrip(',;，；)）') if cleaned_val else ''
+                if head_tok and any(ch.isspace() for ch in cleaned_val) and _IDENT_TOKEN_RE.match(head_tok):
+                    canonical_value = head_tok
+                elif cleaned_val:
+                    canonical_value = cleaned_val
             rel, r_valid = _validate_and_normalize_relation(item.get('R'), '证据不足', assertion)
             clean_ws = '当轮任务' if _OPAQUE_SESSION_RE.match(workspace) else workspace
             raw_subj = str(explicit_subject or item.get('subject_id') or turn.get('speaker_ref') or '').strip()
@@ -749,19 +759,25 @@ def structure_completed_turns(
             views = _sanitize_concept_views(item.get('concept_views'), canonical_value=canonical_value,
                                             conflict_key=conflict_key, assertion=assertion, cause=rel['cause'],
                                             conclusion=rel['conclusion'], entity_cue=entity_cue, module_name=module)
+            is_keyed_symbol = conflict_key.startswith(_LEXICAL_KEY_PREFIXES) or conflict_key == 'target_file'
+            is_ident_slot = conflict_key.startswith(_IDENT_KEY_PREFIXES) or conflict_key == 'target_file'
             value_form = item.get('value_form')
-            if conflict_key.startswith(_NON_LEXICAL_PREFIXES):
+            if conflict_key.startswith(_NON_LEXICAL_PREFIXES) or (
+                not is_keyed_symbol and not conflict_key.startswith('persona')
+            ):
                 value_form = 'causal_clause_graph'
             elif value_form not in _VALUE_FORMS:
                 value_form = ('persona_register' if conflict_key.startswith('persona:') else
                               'verbatim_symbol' if value is not None else 'causal_clause_graph')
             if value_form == 'verbatim_symbol' and (
                 _NON_ATOMIC_VALUE_RE.search(canonical_value)
+                or (is_ident_slot and (any(ch.isspace() for ch in canonical_value)
+                                       or not _IDENT_TOKEN_RE.match(canonical_value)))
                 or ('，' in canonical_value and len(canonical_value) > 16)
                 or len(canonical_value) > 64
             ):
                 value_form = 'causal_clause_graph'
-            lexical = value_form == 'verbatim_symbol' and not conflict_key.startswith(_NON_LEXICAL_PREFIXES)
+            lexical = value_form == 'verbatim_symbol' and is_keyed_symbol
             action_views = [view for view in views if not check_or_strip_target_leakage(view, canonical_value)] if lexical else views
             slot_label = f'{module}:{conflict_key}'
             base_domain = (
@@ -779,7 +795,7 @@ def structure_completed_turns(
                 clause_nodes.append({'edge_role': 'PROHIBIT' if conflict_key.startswith('taboo') else 'SEQUENCE',
                                      'text': rel['conclusion']})
             # Keep concept_views empty across both unit root and canonical_action so frozen ec_gate uses
-            # signed rank-1 operation projection + k_scoped conjunction (multi-view ec_gate gap logged for signed conjunction).
+            # signed rank-1 operation projection + k_scoped conjunction (multi-view ec_gate gap logged per spec-contract).
             payload = {
                 'canonical_value': canonical_value, 'entity_cue': entity_cue, 'concept_views': (),
                 'value_form': value_form, 'clauses': clause_nodes, 'epistemic_state': epistemic, 'subject_id': subject,
@@ -815,7 +831,7 @@ def structure_completed_turns(
 
         for payload, receipt in emitted.values():
             events.append(_StructuredTurnEvent(
-                turn_id=turn_id, timestamp=ts, user_text=user_text, assistant_text=assistant_text,
+                turn_id=turn_id, timestamp=ts, user_text='', assistant_text='',
                 tool_receipt=receipt, structured_payload=payload, dim_tag=dim_tag, workspace_id=workspace,
                 subject_id=payload['subject_id'], speaker_ref=payload['speaker_ref'],
                 source_msg_id=payload['source_msg_id'], value_form=payload['value_form'],
