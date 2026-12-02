@@ -1,7 +1,7 @@
 #!/bin/bash
 # Single runtime environment authority (colab-setup-env-v2):
 # Inputs: PY (default /content/qwen27b/bin/python), SETUP_NEED_NODE (0|1, default 1), SETUP_INSTALL_FLA (0|1, default 1)
-# Outputs: Python 3.11 venv with torch==2.8.0+cu128, transformers==5.22.2, pyarrow, einops; optional fla==0.6.0; optional Node 24.22.3 + dsh@0.2.2-rc.5
+# Outputs: Python 3.11 venv with torch==2.8.0+cu128, transformers==5.22.2, pyarrow, einops; optional fla==0.5.1; optional Node 24.22.3 + dsh@0.2.2-rc.5
 set -euo pipefail
 
 PY="${PY:-/content/qwen27b/bin/python}"
@@ -33,8 +33,8 @@ fi
 "$PY" -c "import torch, transformers, pyarrow; print('[setup_27b] py ready', torch.__version__, transformers.__version__, pyarrow.__version__)"
 
 if [ "$SETUP_INSTALL_FLA" = "1" ]; then
-  if ! "$PY" -c "import fla.ops.gated_delta_rule" >/dev/null 2>&1; then
-    uv pip install --python "$PY" -q --no-deps flash-linear-attention==0.6.0 fla-core==0.6.0
+  if ! "$PY" -c "import fla, fla.ops.gated_delta_rule; assert fla.__version__ == '0.5.1'" >/dev/null 2>&1; then
+    uv pip install --python "$PY" -q --no-deps flash-linear-attention==0.5.1 fla-core==0.5.1
   fi
   "$PY" -c "import fla, fla.ops.gated_delta_rule; print('[setup_27b] fla=' + str(fla.__version__))"
 fi
