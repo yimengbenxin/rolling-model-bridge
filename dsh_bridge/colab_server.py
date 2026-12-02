@@ -344,6 +344,9 @@ def _build_result_event(
     }
 
 
+DEFAULT_STRUCTURER_MAX_TOKENS = 4096
+
+
 class BridgeServerRuntime:
     """In-process runtime coordinating QwenRollingAdapter, real-header ECGate, and per-session BridgeState."""
 
@@ -355,7 +358,7 @@ class BridgeServerRuntime:
         calibration: ProviderCalibrationArtifact | None = None,
         structurer_fn: Callable[[FixedHeader, SingleTurnInput], str] | None = None,
         default_max_tokens: int = 2048,
-        structurer_max_tokens: int = 4096,
+        structurer_max_tokens: int = DEFAULT_STRUCTURER_MAX_TOKENS,
         max_context_tokens: int = 272000,
         auth_token: str | None = None,
     ):
@@ -1314,7 +1317,7 @@ def main() -> None:
     parser.add_argument('--cuda-memory-fraction', type=float, default=0.95)
     parser.add_argument('--default-max-tokens', type=int, default=4096)
     parser.add_argument('--max-context-tokens', type=int, default=272000)
-    parser.add_argument('--structurer-max-tokens', type=int, default=2048)
+    parser.add_argument('--structurer-max-tokens', type=int, default=DEFAULT_STRUCTURER_MAX_TOKENS)
     parser.add_argument('--auth-token', default=None)
     args = parser.parse_args()
 

@@ -695,9 +695,13 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertEqual(unparsed_events[0].tool_receipt['context']['credibility'], '不可知')
 
     def test_protocol_stripping_truncated_json_salvage_and_provenance(self):
-        from dsh_bridge.nl_structurer import STRUCTURER_HEADER
+        from dsh_bridge.nl_structurer import STRUCTURER_HEADER, _blocks
 
         self.assertIn('encyclopedic', STRUCTURER_HEADER.system_text)
+        self.assertEqual(colab_server.DEFAULT_STRUCTURER_MAX_TOKENS, 4096)
+        srv_src = (_EXP_ROOT / 'dsh_bridge/colab_server.py').read_text(encoding='utf-8')
+        self.assertIn("add_argument('--structurer-max-tokens', type=int, default=DEFAULT_STRUCTURER_MAX_TOKENS)", srv_src)
+        self.assertEqual(''.join(_blocks('First sentence. Second sentence.')), 'First sentence. Second sentence.')
         seen_prompts: list[str] = []
 
         def fake_truncated_gen(_hdr: FixedHeader, inp: SingleTurnInput) -> str:

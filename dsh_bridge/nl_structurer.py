@@ -29,7 +29,7 @@ _RELATIONS: dict[str, tuple[bool, bool]] = {
 
 _FOR_PREFIX_RE = re.compile(r'^\s*For\s+[^,]+,\s*', re.IGNORECASE)
 _PROTOCOL_WRAP_RE = re.compile(
-    r'<(?:tool_call|tool_response|system-reminder)\b[^>]*>.*?(?:</(?:tool_call|tool_response|system-reminder)>|$)',
+    r'<(tool_call|tool_response|system-reminder)\b[^>]*>.*?(?:</\1>|$)',
     re.DOTALL | re.IGNORECASE,
 )
 _NON_LEXICAL_PREFIXES = ('constraint:', 'layout:', 'interaction:', 'offline_policy', 'taboo', 'format:')
@@ -417,7 +417,7 @@ def _blocks(text: str):
     limit = 2400
     block = overlap = ''
     units = [seg for line in text.splitlines(keepends=True)
-             for seg in re.split(r'(?<=[。！？!?])\s*|\.(?=\s+)', line) if seg]
+             for seg in re.split(r'(?<=[。！？!?])\s*|(?<=\.)(?=\s+)', line) if seg]
     for unit in units:
         for start in range(0, len(unit), limit):
             part = unit[start:start + limit]
