@@ -28,6 +28,11 @@ _RELATIONS: dict[str, tuple[bool, bool]] = {
 }
 
 _FOR_PREFIX_RE = re.compile(r'^\s*For\s+[^,]+,\s*', re.IGNORECASE)
+_PROTOCOL_WRAP_RE = re.compile(
+    r'<(?:tool_call|tool_response|system-reminder)\b[^>]*>.*?(?:</(?:tool_call|tool_response|system-reminder)>|$)',
+    re.DOTALL | re.IGNORECASE,
+)
+_NON_LEXICAL_PREFIXES = ('constraint:', 'layout:', 'interaction:', 'offline_policy', 'taboo', 'format:')
 _FILE_NAME_RE = re.compile(r'\b([a-zA-Z0-9_-]+\.(?:html|css|js|mjs|ts|tsx|jsx|svg|json))\b')
 _UNCERTAIN_RE = re.compile(
     r'也许|可能|猜测|不确定|暂不确定|未验证|待确认|不可知|\b(?:maybe|perhaps|guess|uncertain|unverified|probably)\b',
@@ -54,13 +59,21 @@ _TRANSIENT_RE = re.compile(
 
 STRUCTURER_HEADER = FixedHeader(
     system_text=(
-        'You are an autonomous two-stage structured-assertion extractor for coding, roleplay, and commission workspaces. '
-        'Output ONLY valid JSON with key "items". Extract ALL persistent specifications, archive facts, candidate '
-        'ideas or proposals, personal preferences, and interpersonal or roleplay addressing habits (e.g. "宝宝"). '
-        'CRITICAL: Return {"items":[]} whenever a turn only contains routine per-turn execution instructions '
-        '(such as per-turn word-count targets like "用 150 字总结本批记录", tool-usage flags like "无需调用脚本", '
-        'observation headers like "以下为本批次实测数据", or generic reminders without new concrete values) '
-        'plus transient per-item observation logs, with NO new persistent rule or explicit parameter override. '
+        'You are an autonomous two-stage structured-assertion extractor for coding, roleplay, '
+        'commission workspaces, multi-session dialogues, and factual or encyclopedic corpora. '
+        'Output ONLY valid JSON with key "items". Extract ALL persistent specifications, '
+        'entity-attribute-value facts (including third-person biographical, geographical, historical, '
+        'organizational, and counterfactual or updated statements in articles and documents), '
+        'dialogue events and timelines, candidate ideas or proposals, personal preferences, '
+        'and interpersonal or roleplay addressing habits (e.g. "宝宝"). '
+        'CRITICAL: Return {"items":[]} ONLY when the input contains nothing except routine per-turn '
+        'execution or formatting meta-instructions (such as per-turn word-count targets like "用 150 字总结本批记录", '
+        'tool-usage flags like "无需调用脚本", or observation headers like "以下为本批次实测数据") '
+        'with zero factual statements, events, preferences, or specifications. '
+        'For third-person or encyclopedic facts (e.g. "Marie Curie was born in Warsaw"), '
+        'set subject_id to the specific entity ("Marie Curie"), conflict_key to "fact:<entity_attribute>", '
+        'canonical_value to the exact target fact ("Warsaw"), value_form to "verbatim_symbol", '
+        'and R.type to "充分条件" (forward=true, backward=false) grounded in the stated record. '
         'Give EVERY independent proposition its OWN specific conflict_key '
         '(e.g. "persona:self_title", "persona:metaphor", "taboo:style_ban", "taboo:service_scope", '
         '"format:section_order", "constraint:unknown_abstain", "css_var:--brand-primary", "const:MAX_RETRIES") '
@@ -312,6 +325,36 @@ def _validate_and_normalize_relation(
     return {'type': r_type, 'forward': exp_fwd, 'backward': exp_bwd, 'cause': cause, 'conclusion': conclusion}, True
 
 
+def _strip_protocol_wrappers(text: str) -> str:
+    if not text:
+        return ''
+    cleaned = _PROTOCOL_WRAP_RE.sub(' ', text)
+    lines = [' '.join(line.split()) for line in cleaned.splitlines()]
+    return '\n'.join(line for line in lines if line).strip()
+
+
+def _salvage_json_items(text: str, start_pos: int) -> list[dict[str, Any]] | None:
+    arr_match = re.search(r'"items"\s*:\s*\[', text[start_pos:])
+    idx = (start_pos + arr_match.end()) if arr_match else (start_pos + 1 if text[start_pos] == '[' else -1)
+    if idx < 0:
+        return None
+    decoder = json.JSONDecoder()
+    salvaged: list[dict[str, Any]] = []
+    n = len(text)
+    while idx < n:
+        while idx < n and text[idx] in ' \t\r\n,':
+            idx += 1
+        if idx >= n or text[idx] == ']':
+            break
+        try:
+            obj, idx = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict) and ('assertion' in obj or 'R' in obj):
+            salvaged.append(obj)
+    return salvaged or None
+
+
 def _parse_llm_json(raw_output: str) -> list[dict[str, Any]] | None:
     text = re.sub(
         r'^\s*(?:<think>.*?</think>\s*)+',
@@ -327,7 +370,7 @@ def _parse_llm_json(raw_output: str) -> list[dict[str, Any]] | None:
     try:
         parsed, _ = json.JSONDecoder().raw_decode(text, start.start())
     except json.JSONDecodeError:
-        return None
+        return _salvage_json_items(text, start.start())
     if isinstance(parsed, dict):
         items = parsed.get('items')
         if isinstance(items, list):
@@ -371,17 +414,19 @@ def _build_extractor_prompt(turn: dict[str, Any], workspace_id: str, user_text: 
 
 
 def _blocks(text: str):
-    limit = 6000
+    limit = 2400
     block = overlap = ''
-    for line in text.splitlines(keepends=True):
-        for start in range(0, len(line), limit):
-            part = line[start:start + limit]
-            if len(block) + len(part) > limit:
+    units = [seg for line in text.splitlines(keepends=True)
+             for seg in re.split(r'(?<=[。！？!?])\s*|\.(?=\s+)', line) if seg]
+    for unit in units:
+        for start in range(0, len(unit), limit):
+            part = unit[start:start + limit]
+            if len(block) + len(part) > limit and block:
                 yield block
                 block = overlap if len(overlap) + len(part) <= limit else ''
             block += part
             if part.strip():
-                overlap = part if len(line) <= 320 else ''
+                overlap = part if len(unit) <= 240 else ''
     if block or not text:
         yield block
 
@@ -441,8 +486,10 @@ def structure_completed_turns(
         dim_tag = int(turn.get('dim_tag', 1))
         role = turn.get('role')
         native_text = str(turn.get('raw_text') or '')
-        user_text = str(turn.get('user_text') or (native_text if role != 'assistant' else ''))
-        assistant_text = str(turn.get('assistant_text') or (native_text if role == 'assistant' else ''))
+        raw_user = str(turn.get('user_text') or (native_text if role != 'assistant' else ''))
+        raw_assistant = str(turn.get('assistant_text') or (native_text if role == 'assistant' else ''))
+        user_text = _strip_protocol_wrappers(raw_user)
+        assistant_text = _strip_protocol_wrappers(raw_assistant)
         speaker = str(turn.get('speaker_ref') or role or 'user')
         explicit_subject = turn.get('subject_id') or turn.get('subject')
         source_msg_id = str(turn.get('source_msg_id') or turn.get('msg_id') or uuid4().hex)
@@ -451,6 +498,8 @@ def structure_completed_turns(
         tool_succeeded = any(o.get('ok') is True for o in tool_outcomes)
         ts = _normalize_timestamp(turn.get('timestamp'), now_utc, idx * 1000)
         seen_files = _extract_basenames(tool_outcomes, user_text, assistant_text, known_files=seen_files)
+        if not user_text and not assistant_text and not tool_outcomes:
+            continue
 
         utterance = ' '.join((user_text or assistant_text).split())
         other_text = assistant_text if user_text else ''
@@ -519,9 +568,12 @@ def structure_completed_turns(
                 for clause in (user_evidence or (assistant_evidence if source_kind in ('text', 'image_caption') else ()))
             )
             raw_ctx = item.get('context') if isinstance(item.get('context'), dict) else {}
+            assistant_only = bool(user_text) and bool(assistant_evidence) and not user_evidence
             epistemic = item.get('epistemic_state')
             if uncertain:
                 epistemic = 'unknowable' if epistemic == 'unknowable' else 'candidate'
+            elif assistant_only and epistemic != 'unknowable':
+                epistemic = 'candidate'
             elif epistemic not in ('confirmed', 'candidate', 'unknowable'):
                 epistemic = 'unknowable' if raw_ctx.get('credibility') == '不可知' else 'confirmed'
             verified = (r_valid and epistemic == 'confirmed' and raw_ctx.get('credibility') != '不可知'
@@ -541,10 +593,12 @@ def structure_completed_turns(
                                             conflict_key=conflict_key, assertion=assertion, cause=rel['cause'],
                                             conclusion=rel['conclusion'], entity_cue=entity_cue, module_name=module)
             value_form = item.get('value_form')
-            if value_form not in _VALUE_FORMS:
+            if conflict_key.startswith(_NON_LEXICAL_PREFIXES):
+                value_form = 'causal_clause_graph'
+            elif value_form not in _VALUE_FORMS:
                 value_form = ('persona_register' if conflict_key.startswith('persona:') else
                               'verbatim_symbol' if value is not None else 'causal_clause_graph')
-            lexical = value_form == 'verbatim_symbol' and not conflict_key.startswith('taboo')
+            lexical = value_form == 'verbatim_symbol' and not conflict_key.startswith(_NON_LEXICAL_PREFIXES)
             action_views = [view for view in views if not check_or_strip_target_leakage(view, canonical_value)] if lexical else views
             # A causal clause graph binds the Stage-1 cause and conclusion to their logical edge roles.
             clause_nodes = []

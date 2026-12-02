@@ -1,5 +1,4 @@
-import os from 'node:os';
-const runtime = process.env.DSH_RUNTIME_DIR || (os.homedir() + '/.local/share/dsh-runtime');
+const runtime = process.env.DSH_RUNTIME_DIR || '/opt/dsh-runtime';
 const load = path => import(runtime + '/node_modules/@deepseek-ai/' + path);
 const { LlmAdapter, LlmError, attributionHeaders } = await load('dsh-llm/lib/index.js');
 const { default: z } = await load('schemastery/lib/index.mjs');

@@ -355,7 +355,7 @@ class BridgeServerRuntime:
         calibration: ProviderCalibrationArtifact | None = None,
         structurer_fn: Callable[[FixedHeader, SingleTurnInput], str] | None = None,
         default_max_tokens: int = 2048,
-        structurer_max_tokens: int = 2048,
+        structurer_max_tokens: int = 4096,
         max_context_tokens: int = 272000,
         auth_token: str | None = None,
     ):

@@ -146,19 +146,26 @@ class RawSessionNotebook:
 
 def run_notebook_assisted_turn(notebook: RawSessionNotebook, *, workspace_id: str, before_turn_id: int,
         closure_edges: Sequence[Mapping[str, Any]], run_step_fn: Callable, parse_output_fn: Callable, max_hops: int = 2):
-    history, receipts = [], []
+    history, receipts, hops_used, cap = [], [], 0, min(2, max_hops)
     while True:
         result = run_step_fn(history)
         calls = [b for b in parse_output_fn(result) if b['type']=='tool-call']
         queries = [b for b in calls if b['name']=='query_raw_notebook']
-        if not queries: return result, receipts
-        if calls != queries or len(receipts) + len(queries) > min(2, max_hops):
-            raise ValueError('Invalid notebook call batch or hop limit')
+        if not queries or calls != queries:
+            return result, receipts
         history.append({'role':'assistant', 'content':result.text})
-        for call in queries:
-            args = json.loads(call['arguments'])
-            if not isinstance(args,dict) or 'mode' not in args or args.keys()-_PARAMS.keys():
-                raise ValueError('Invalid notebook parameters')
-            receipt = notebook.query(workspace_id, before_turn_id=before_turn_id, closure_edges=closure_edges, **args)
-            receipts.append(receipt)
-            history.append({'role':'user','content':f'<tool_response>\n{receipt.formatted_obs}\n</tool_response>'})
+        if hops_used >= cap:
+            history.append({'role':'user','content':'<tool_response>\n[原始记录查询已达单轮上限，请直接依据已有信息作答。]\n</tool_response>'})
+            return run_step_fn(history), receipts
+        for call in queries[:cap - hops_used]:
+            hops_used += 1
+            try:
+                args = json.loads(call['arguments'])
+                if not isinstance(args,dict) or 'mode' not in args or args.keys()-_PARAMS.keys():
+                    raise ValueError('Invalid notebook parameters')
+                receipt = notebook.query(workspace_id, before_turn_id=before_turn_id, closure_edges=closure_edges, **args)
+            except (TypeError, ValueError, KeyError) as exc:
+                history.append({'role':'user','content':f'<tool_response>\n[查询参数无效：{exc}]\n</tool_response>'})
+            else:
+                receipts.append(receipt)
+                history.append({'role':'user','content':f'<tool_response>\n{receipt.formatted_obs}\n</tool_response>'})

@@ -116,6 +116,35 @@ class RawSessionNotebookContracts(unittest.TestCase):
         self.assertIs(result, constructive)
         self.assertEqual(receipts, [])
 
+    def test_malformed_model_tool_args_and_hop_cap_recover_cleanly(self):
+        self.append('m1', 1, 'user', '记录A')
+        steps = [
+            ModelResult('bad-args'),
+            ModelResult('good-args'),
+            ModelResult('over-cap'),
+            ModelResult('最终回答'),
+        ]
+        histories = []
+        def run(history):
+            histories.append(list(history))
+            return steps.pop(0)
+        def parse(res):
+            if res.text == 'bad-args':
+                return [{'type': 'tool-call', 'name': 'query_raw_notebook', 'arguments': '{"query":"记录A"}'}]
+            if res.text == 'good-args':
+                return [{'type': 'tool-call', 'name': 'query_raw_notebook', 'arguments': '{"mode":"search","phrase":"记录A"}'}]
+            if res.text == 'over-cap':
+                return [{'type': 'tool-call', 'name': 'query_raw_notebook', 'arguments': '{"mode":"search","phrase":"记录A"}'}]
+            return [{'type': 'text', 'text': res.text}]
+        result, receipts = run_notebook_assisted_turn(
+            self.book, workspace_id='workspace-a', before_turn_id=2,
+            closure_edges=(), run_step_fn=run, parse_output_fn=parse, max_hops=2,
+        )
+        self.assertEqual(result.text, '最终回答')
+        self.assertEqual(len(receipts), 1)
+        self.assertIn('查询参数无效', histories[1][-1]['content'])
+        self.assertIn('已达单轮上限', histories[3][-1]['content'])
+
 
 if __name__ == '__main__':
     unittest.main()

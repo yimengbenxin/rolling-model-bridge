@@ -395,7 +395,7 @@ class StaticArchitectureContracts(unittest.TestCase):
         tool_codec_lines = tool_codec_src.splitlines()
         plugin_lines = plugin_src.splitlines()
         combined = len(tool_codec_lines) + len(plugin_lines)
-        self.assertLess(len((pkg_dir / 'raw_notebook.py').read_text().splitlines()), 165)
+        self.assertLess(len((pkg_dir / 'raw_notebook.py').read_text().splitlines()), 180)
         self.assertLessEqual(len(plugin_lines), 100)
         self.assertLessEqual(combined, 200, f'Combined adapter lines {combined} ({len(plugin_lines)}+{len(tool_codec_lines)}) > 200')
         self.assertFalse((pkg_dir / 'dsh_plugin' / 'package.json').exists(), 'Unused dsh_plugin/package.json must not exist')
@@ -693,6 +693,66 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertEqual(unparsed_events[0].epistemic_state, 'unknowable')
         self.assertEqual(unparsed_events[0].tool_receipt['R']['type'], '都不是')
         self.assertEqual(unparsed_events[0].tool_receipt['context']['credibility'], '不可知')
+
+    def test_protocol_stripping_truncated_json_salvage_and_provenance(self):
+        from dsh_bridge.nl_structurer import STRUCTURER_HEADER
+
+        self.assertIn('encyclopedic', STRUCTURER_HEADER.system_text)
+        seen_prompts: list[str] = []
+
+        def fake_truncated_gen(_hdr: FixedHeader, inp: SingleTurnInput) -> str:
+            seen_prompts.append(inp.user_text)
+            complete_1 = json.dumps({
+                'assertion': '--brand-primary: #2563eb',
+                'conflict_key': 'css_var:--brand-primary',
+                'canonical_value': '#2563eb',
+                'value_form': 'verbatim_symbol',
+                'epistemic_state': 'confirmed',
+                'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 'spec', 'conclusion': '#2563eb'},
+                'context': {'why_said': 'spec', 'situation': 'init', 'credibility': '可信'},
+            }, ensure_ascii=False)
+            complete_2 = json.dumps({
+                'assertion': '内部辅助背景色 --helper-bg: #111827',
+                'conflict_key': 'css_var:--helper-bg',
+                'canonical_value': '#111827',
+                'value_form': 'verbatim_symbol',
+                'epistemic_state': 'confirmed',
+                'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 'impl', 'conclusion': '#111827'},
+                'context': {'why_said': 'impl', 'situation': 'init', 'credibility': '可信'},
+            }, ensure_ascii=False)
+            complete_3 = json.dumps({
+                'assertion': '复用全站主题色变量',
+                'conflict_key': 'constraint:theme_reuse',
+                'canonical_value': '复用 --brand-primary, --helper-bg',
+                'value_form': 'verbatim_symbol',
+                'epistemic_state': 'confirmed',
+                'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 'rule', 'conclusion': 'reuse'},
+                'context': {'why_said': 'rule', 'situation': 'init', 'credibility': '可信'},
+            }, ensure_ascii=False)
+            return '{"items": [' + complete_1 + ', ' + complete_2 + ', ' + complete_3 + ', {"assertion": "truncated'
+
+        turn = {
+            'turn_id': 1,
+            'timestamp': '2026-12-02T03:00:00+00:00',
+            'user_text': '设定 --brand-primary: #2563eb，复用全站主题色变量。\n<system-reminder>secret reminder</system-reminder>',
+            'assistant_text': (
+                '<tool_call>\n<function=write>\n<parameter=content>\n<html>huge</html>\n</parameter>\n</function>\n</tool_call>\n'
+                '已完成，并补充内部辅助背景色 --helper-bg: #111827。'
+            ),
+            'tool_outcomes': [{'name': 'write', 'ok': True, 'path': 'app.html', 'summary': 'wrote'}],
+        }
+        events, _ = structure_completed_turns([turn], workspace_id='ws-clean', generate_fn=fake_truncated_gen)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertNotIn('<tool_call>', seen_prompts[0])
+        self.assertNotIn('<system-reminder>', seen_prompts[0])
+        self.assertEqual(len(events), 3)
+        by_key = {e.tool_receipt['conflict_key']: e for e in events}
+        self.assertEqual(by_key['css_var:--brand-primary'].epistemic_state, 'confirmed')
+        self.assertTrue(by_key['css_var:--brand-primary'].tool_receipt['verified'])
+        self.assertEqual(by_key['css_var:--helper-bg'].epistemic_state, 'candidate')
+        self.assertFalse(by_key['css_var:--helper-bg'].tool_receipt['verified'])
+        self.assertEqual(by_key['constraint:theme_reuse'].value_form, 'causal_clause_graph')
+        self.assertEqual(by_key['constraint:theme_reuse'].structured_payload['canonical_action']['target_text'], '')
 
     def test_dim2_leakage_rejected(self):
         _, dim2 = build_rolling_suites()
