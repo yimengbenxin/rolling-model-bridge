@@ -1,4 +1,4 @@
-"""PLAN-0072 benchmark tasks: gauge reachability check, 4x5-turn frontend suites, 5-slice Dim-1 probes, and deliverable evaluator.
+"""DeepSeek Harness benchmark tasks: gauge reachability check, 4x5-turn frontend suites, 5-slice Dim-1 probes, and deliverable evaluator.
 
 Module contract (frozen id: dsh-tasks-v2, task definitions & evaluator part):
 - Inputs:

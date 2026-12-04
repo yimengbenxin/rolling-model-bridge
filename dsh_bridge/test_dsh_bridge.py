@@ -1,4 +1,4 @@
-"""End-to-end contract and integration tests for PLAN-0070 v3 (dsh_bridge).
+"""End-to-end contract and integration tests for dsh_bridge (RPMB v2.0).
 
 Covers:
 1. Static architectural gates (combined <=200 lines adapter, max line <=115 chars, no `;` statement cramming,
@@ -769,7 +769,7 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertEqual(by_key['css_var:--brand-primary'].structured_payload['concept_views'], ())
         self.assertEqual(by_key['css_var:--brand-primary'].structured_payload['canonical_action']['concept_views'], ())
 
-        # Guard PLAN-0080: dom_id HTML tag wrapper strips to bare #id and non-atomic Chinese sentence -> causal_clause_graph.
+        # Contract guard: dom_id HTML tag wrapper strips to bare #id and non-atomic Chinese sentence -> causal_clause_graph.
         p80_items = {
             'items': [
                 {
@@ -809,7 +809,7 @@ class NLStructurerContracts(unittest.TestCase):
         self.assertEqual(p80_by_key['fact:crank_origin'].value_form, 'causal_clause_graph')
         self.assertEqual(p80_by_key['fact:crank_origin'].structured_payload['canonical_action']['target_text'], '')
 
-        # Guard PLAN-0081: adaptive large-turn block budget (<=4 blocks on 288KB turn, lossless) and slot-keyed symbol contract.
+        # Contract guard: adaptive large-turn block budget (<=4 blocks on 288KB turn, lossless) and slot-keyed symbol contract.
         huge_turn = '\n'.join(f'Record {idx:05d} Alpha.' for idx in range(13800))
         huge_blocks = list(_blocks(huge_turn))
         self.assertLessEqual(len(huge_blocks), 4)
@@ -1159,7 +1159,7 @@ class ColabServerContracts(unittest.TestCase):
         self.assertGreater(deltas[5][-1], 0)  # Lexical injection in the write body.
         self.assertFalse(any(deltas[-1]))  # A satisfied value stays closed after </tool_call>.
 
-        # Guard PLAN-0080: tentative '<' followed by HTML tag name in PROSE replays into cursor/material_ids without ping-pong.
+        # Contract guard: tentative '<' followed by HTML tag name in PROSE replays into cursor/material_ids without ping-pong.
         replay_seen: list[list[int]] = []
 
         def record_gate(gate, hidden, latch, ids_seen, env, **kwargs):
@@ -1185,7 +1185,7 @@ class ColabServerContracts(unittest.TestCase):
             self.runtime.handle_probe(dict(session_id='runtime-context', prompt=human, prior_turn_history_chars=0), 1)
         self.assertEqual(self.adapter.tokenizer.decode(replay_seen[-1]), '12px <section>')
 
-        # Guard PLAN-0081: intra-turn <tool_response> already containing 12px releases that slot on subsequent edit steps,
+        # Contract guard: intra-turn <tool_response> already containing 12px releases that slot on subsequent edit steps,
         # while a newly overridden unseen value (24px) retains full CONSTRUCTIVE_PAYLOAD lexical emission inside edit.
         edit_deltas_seen: list[list[int]] = []
         edit_prefix = '<tool_call><function=edit><parameter=old_string>x</parameter><parameter=new_string>\n'
