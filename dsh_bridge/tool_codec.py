@@ -39,7 +39,7 @@ def split_turn_for_adapter(messages: list[dict]) -> tuple[list[dict], SingleTurn
     return (out[:-1], SingleTurnInput(out[-1]['content'])) if out[-1]['role'] == 'user' else (
         out, SingleTurnInput('Continue.'))
 def classify_tool_stream_state(decoded_tail, *, constructive_tools=('write', 'write_file', 'edit', 'edit_file'),
-        audit_tools=('query_raw_notebook', 'inspect_env')) -> str:
+        audit_tools=('inspect_env',)) -> str:
     tail = _THINK.sub('', decoded_tail).lstrip()
     if tail and (tail.startswith('<think>') or '<think>'.startswith(tail)): return 'THINK'
     if '<tool_call>' not in (tail := _CALL.sub('', tail)):

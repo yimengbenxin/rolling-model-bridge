@@ -1,13 +1,13 @@
 #!/bin/bash
-# Rolling Parametric Memory Bridge v2.0 Colab in-VM loopback entry for provider calibration v10, optional RollingArena + H1/H2 GPU probe,
-# and 6-arm public memory + Otome high-chatter benchmarks (Qwen3-4B-Instruct-2507 & Qwen3.8-27B).
+# Rolling Parametric Memory Bridge (Enterprise Knowledge-Base Edition) GPU runner for provider calibration v10,
+# RollingArena 112-query multi-domain suites + H1/H2 mechanistic probes, and MemoryAgentBench-CR conflict resolution.
 set -euo pipefail
 unset PYTORCH_CUDA_ALLOC_CONF
 export NVIDIA_TF32_OVERRIDE=0
 
 PUB_MODEL="${PUB_MODEL:-4b}"
-PUB_BENCH="${PUB_BENCH:-locomo}"
-PUB_ARMS="${PUB_ARMS-base,native,bm25,t4,bridge,bridge_notebook}"
+PUB_BENCH="${PUB_BENCH:-mab_cr}"
+PUB_ARMS="${PUB_ARMS-base,native,bm25,t4,bridge}"
 SHARD_INDEX="${SHARD_INDEX:-0}"
 NUM_SHARDS="${NUM_SHARDS:-1}"
 PUB_LIMIT_CORPORA="${PUB_LIMIT_CORPORA:-}"
@@ -49,53 +49,14 @@ case "$PUB_MODEL" in
 esac
 
 case "$PUB_BENCH" in
-  otome_chatter)
-    CLI_BENCH="otome_chatter"
-    DATA_PATH=""
-    SUBSET_PATH="${PUB_SUBSET_IDS:-}"
-    FETCH_TARGET=""
-    ;;
-  locomo)
-    CLI_BENCH="locomo"
-    DATA_PATH="${PUB_DATA_PATH:-$ASSETS_DIR/locomo10.json}"
-    SUBSET_PATH="${PUB_SUBSET_IDS:-}"
-    FETCH_TARGET=""
-    ;;
-  mab_cr)
+  mab_cr|memory_agent_bench)
     CLI_BENCH="memory_agent_bench"
     DATA_PATH="${PUB_DATA_PATH:-$PUBDATA_DIR/mab_cr.jsonl}"
-    SUBSET_PATH="${PUB_SUBSET_IDS:-}"
+    SUBSET_PATH="${PUB_SUBSET_IDS:-$ASSETS_DIR/subset_mab_cr_32k.json}"
     FETCH_TARGET="mab_cr"
     ;;
-  mab_ar_lme)
-    CLI_BENCH="memory_agent_bench"
-    DATA_PATH="${PUB_DATA_PATH:-$PUBDATA_DIR/mab_ar_lme.jsonl}"
-    SUBSET_PATH="${PUB_SUBSET_IDS:-}"
-    FETCH_TARGET="mab_ar_lme"
-    ;;
-  memory_agent_bench)
-    CLI_BENCH="memory_agent_bench"
-    DATA_PATH="${PUB_DATA_PATH:-$PUBDATA_DIR/mab_cr.jsonl}"
-    SUBSET_PATH="${PUB_SUBSET_IDS:-}"
-    case "$DATA_PATH" in
-      *mab_ar_lme.jsonl) FETCH_TARGET="mab_ar_lme" ;;
-      *) FETCH_TARGET="mab_cr" ;;
-    esac
-    ;;
-  longmemeval_s)
-    CLI_BENCH="longmemeval_s"
-    DATA_PATH="${PUB_DATA_PATH:-$PUBDATA_DIR/longmemeval_s_cleaned.json}"
-    SUBSET_PATH="${PUB_SUBSET_IDS-$ASSETS_DIR/subset_longmemeval_s_sub100.json}"
-    FETCH_TARGET="longmemeval_s"
-    ;;
-  personamem_v2)
-    CLI_BENCH="personamem_v2"
-    DATA_PATH="${PUB_DATA_PATH:-$PUBDATA_DIR/personamem_v2}"
-    SUBSET_PATH="${PUB_SUBSET_IDS-$ASSETS_DIR/subset_persona_mem_v2_128k_40.json}"
-    FETCH_TARGET="personamem_v2"
-    ;;
   *)
-    echo "[pubbench] ERROR: unsupported PUB_BENCH=${PUB_BENCH}" >&2
+    echo "[pubbench] ERROR: unsupported PUB_BENCH=${PUB_BENCH} (expected mab_cr or memory_agent_bench)" >&2
     exit 2
     ;;
 esac
@@ -167,15 +128,10 @@ PUB_MAX_CONTEXT_CHARS="${PUB_MAX_CONTEXT_CHARS:-800000}"
 PUB_FETCH_TARGETS="${PUB_FETCH_TARGETS-$FETCH_TARGET}"
 
 if [ -n "$PUB_FETCH_TARGETS" ]; then
-  PERSONA_SUBSET_ARG="$ASSETS_DIR/subset_persona_mem_v2_128k_40.json"
-  if [ "$PUB_BENCH" = "personamem_v2" ] && [ -n "$SUBSET_PATH" ]; then
-    PERSONA_SUBSET_ARG="$SUBSET_PATH"
-  fi
   echo "[pubbench] $(date -Iseconds) stage 1b: fetching public benchmark targets=${PUB_FETCH_TARGETS}"
   # shellcheck disable=SC2086
   timeout -k 15 1200 "$PY" -B "$PWD/fetch_public_benchmarks.py" \
     --out-dir "$PUBDATA_DIR" \
-    --persona-subset "$PERSONA_SUBSET_ARG" \
     $PUB_FETCH_TARGETS
 fi
 

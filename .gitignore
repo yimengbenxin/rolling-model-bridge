@@ -7,13 +7,9 @@ venv/
 .DS_Store
 *.pt
 *.safetensors
-*.sqlite3
-*.db
 /out/
 /ckpt/
 /models/
 /pubdata/
-/pubbench_assets/locomo10.json
 .rolling-arena-*
-.longmem-dsh-*
 eco_cache.jsonl

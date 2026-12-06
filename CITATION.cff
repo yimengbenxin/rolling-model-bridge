@@ -1,10 +1,10 @@
 cff-version: 1.2.0
 message: "If you use Rolling Parametric Memory Bridge (Model Bridge) in your research, please cite it using the metadata below."
-title: "Rolling Parametric Memory Bridge (Model Bridge, Version 2.0): Non-Commutative Conformal Theory, Dual-Tier Lossless Synergy, and Community Benchmark Evaluation on Frozen Backbones"
-version: "2.0.0"
-date-released: "2026-12-04"
-doi: "10.5281/zenodo.24688731"
-url: "https://doi.org/10.5281/zenodo.24688731"
+title: "Rolling Parametric Memory Bridge (Model Bridge): Non-Commutative Conformal Weight Modulation for Million-Token Enterprise Structured Knowledge Bases on Frozen Backbones"
+version: "2.1.0"
+date-released: "2026-12-06"
+doi: "10.5281/zenodo.24871789"
+url: "https://doi.org/10.5281/zenodo.24871789"
 repository-code: "https://github.com/yimengbenxin/rolling-model-bridge"
 license: Apache-2.0
 authors:
@@ -16,9 +16,9 @@ authors:
 keywords:
   - "Model Bridge"
   - "Rolling Parametric Memory Bridge"
+  - "Enterprise Structured Knowledge Bases"
   - "Large Language Models"
   - "Parametric Memory"
   - "Training-Free Weight Modulation"
-  - "Split Conformal Prediction"
-  - "Non-Commutative Subspaces"
-  - "Long-Horizon Agents"
+  - "Split Conformal Calibration"
+  - "Non-Commutative Role Subspaces"

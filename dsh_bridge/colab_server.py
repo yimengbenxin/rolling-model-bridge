@@ -20,7 +20,7 @@ HTTP Contract (all endpoints enforce `Authorization: Bearer <token>` -> 401 UNAU
 4. POST /v1/bridge/stream
    - Input JSON:
      {session_id?: str, workspace_id?: str, provider?: str, system?: str, tools?: list[dict],
-      current_turn_messages: list[dict], source_msg_id?: str, enable_raw_notebook?: bool,
+      current_turn_messages: list[dict], source_msg_id?: str,
       prior_turn_history_chars: 0, max_tokens?: int, purpose?: str}
    - Output 200 SSE with incremental {"type":"text_delta","text":...} frames and a terminal event:
      data: {"type":"result","blocks":[...],"usage":{...},"telemetry":{...}}
@@ -28,7 +28,7 @@ HTTP Contract (all endpoints enforce `Authorization: Bearer <token>` -> 401 UNAU
                  | CONTEXT_WINDOW_EXCEEDED, 401 UNAUTHORIZED, 403 WORKSPACE_MISMATCH, 409 PRE_PROMPT_INVARIANT_VIOLATION
 
 5. POST /v1/bridge/ingest
-   - Input JSON: {session_id: str, workspace_id?: str, system?: str, tools?: list[dict], prewarm_notebook?: bool,
+   - Input JSON: {session_id: str, workspace_id?: str, system?: str, tools?: list[dict],
                   bridge_delta_turns: list[dict], prior_turn_history_chars: 0}
    - Output 200 JSON: {ok: bool, session_id: str, synced_turns: int, prewarmed_headers: int, active_units: int,
                        active_claims: list[str], active_rendered: list[str], addressable_rendered: list[str],
@@ -39,11 +39,11 @@ HTTP Contract (all endpoints enforce `Authorization: Bearer <token>` -> 401 UNAU
 6. POST /v1/bridge/probe
    - Input JSON:
      {session_id: str, workspace_id?: str, system?: str, prompt|question: str,
-      enable_raw_notebook?: bool, prior_turn_history_chars: 0, max_tokens?: int}
+      prior_turn_history_chars: 0, max_tokens?: int}
    - Output 200 JSON:
      {session_id: str, answer: str, text: str, prior_turn_history_chars: 0,
       active_units: int, active_claims: list[str], active_rendered: list[str],
-      gate_fired_tokens: int, telemetry: dict, notebook_accessed: bool, notebook_injected_chars: int, notebook_receipts: list}
+      gate_fired_tokens: int, telemetry: dict}
    - Errors: 400 INVALID_REQUEST | INVALID_JSON | HISTORY_INJECTION_FORBIDDEN | DIM2_LEAKAGE_FORBIDDEN
                  | CONTEXT_WINDOW_EXCEEDED, 401 UNAUTHORIZED, 403 WORKSPACE_MISMATCH, 404 SESSION_NOT_FOUND, 409 PRE_PROMPT_INVARIANT_VIOLATION
 """
@@ -88,7 +88,6 @@ from rolling.value_routes import (
 
 from .nl_structurer import structure_completed_turns
 from . import tool_codec
-from .raw_notebook import NOTEBOOK_TOOL_SCHEMA, RawSessionNotebook, run_notebook_assisted_turn
 from .tool_codec import build_fixed_header, parse_assistant_output, split_turn_for_adapter
 
 _PROBE_SYSTEM_DEFAULT = (
@@ -140,7 +139,6 @@ class HttpError(Exception):
 class BridgeSession:
     session_id: str
     workspace_id: str
-    notebook: RawSessionNotebook = field(default_factory=RawSessionNotebook)
     state: RollingBridgeState | None = None
     key_vectors: dict[tuple[str, str, str], torch.Tensor] = field(default_factory=dict)
     ingested_turn_ids: set[int] = field(default_factory=set)
@@ -571,39 +569,34 @@ class BridgeServerRuntime:
                 except ValueError:
                     for fmt in ('%I:%M %p on %d %B, %Y', '%Y/%m/%d (%a) %H:%M', '%Y/%m/%d'):
                         try:
-                            return datetime.strptime(s, fmt).replace(tzinfo=session.notebook.tz).isoformat()
+                            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).isoformat()
                         except ValueError:
                             continue
                     if interval := parse_utc_interval_ns(s):
                         return datetime.fromtimestamp(interval[0] / 1e9, tz=timezone.utc).isoformat()
             return datetime.now(timezone.utc).isoformat()
 
-        with session.notebook.transaction():
-            for turn in pending:
-                stamp = _norm_stamp(turn.get('timestamp'))
-                turn['timestamp'] = stamp
-                messages = turn.get('messages')
-                if messages is None:
-                    messages = [dict(role=role, content=turn[key]) for role, key in
-                                [('user', 'user_text'), ('assistant', 'assistant_text')] if turn.get(key)]
-                    messages.extend(dict(role='tool', content=o['summary'], speaker_ref=o.get('name') or 'tool')
-                                    for o in turn.get('tool_outcomes', []) if isinstance(o, dict) and o.get('summary'))
-                elif not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
-                    raise HttpError(400, 'INVALID_REQUEST', 'turn messages must be a list of objects')
-                texts = {'user': [], 'assistant': []}
-                for index, msg in enumerate(messages):
-                    role = msg.get('role', 'user')
-                    raw = msg.get('raw_text', msg.get('content', ''))
-                    speaker = msg.get('speaker_ref') or (turn.get('speaker_ref') if role != 'assistant' else None) or role
-                    msg_id = msg.get('msg_id') or msg.get('id') or (turn.get('msg_id') if index == 0 else None)
-                    msg_stamp = _norm_stamp(msg.get('timestamp')) if msg.get('timestamp') else stamp
-                    session.notebook.append_turn(session.workspace_id, str(msg_id or f"{turn['source_msg_id']}:{index}"),
-                        turn['turn_id'], speaker, msg_stamp, raw,
-                        role=role, source_kind=msg.get('source_kind') or ('tool' if speaker == 'tool' else 'utterance'))
-                    if role != 'tool':
-                        texts['assistant' if role == 'assistant' else 'user'].append(str(raw))
-                for role, contents in texts.items():
-                    turn.setdefault(role + '_text', '\n'.join(contents))
+        for turn in pending:
+            stamp = _norm_stamp(turn.get('timestamp'))
+            turn['timestamp'] = stamp
+            messages = turn.get('messages')
+            if messages is None:
+                messages = [dict(role=role, content=turn[key]) for role, key in
+                            [('user', 'user_text'), ('assistant', 'assistant_text')] if turn.get(key)]
+                messages.extend(dict(role='tool', content=o['summary'], speaker_ref=o.get('name') or 'tool')
+                                for o in turn.get('tool_outcomes', []) if isinstance(o, dict) and o.get('summary'))
+            elif not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+                raise HttpError(400, 'INVALID_REQUEST', 'turn messages must be a list of objects')
+            texts = {'user': [], 'assistant': []}
+            for msg in messages:
+                role = msg.get('role', 'user')
+                raw = msg.get('raw_text', msg.get('content', ''))
+                if role != 'tool':
+                    texts['assistant' if role == 'assistant' else 'user'].append(str(raw))
+            for role, contents in texts.items():
+                turn.setdefault(role + '_text', '\n'.join(contents))
+
+        if True:
 
             try:
                 events, structurer_ms = structure_completed_turns(
@@ -930,43 +923,11 @@ class BridgeServerRuntime:
             raise HttpError(409, 'PRE_PROMPT_INVARIANT_VIOLATION',
                             'The session snapshot was published after this request arrived')
 
-    def _answer_bridge(self, session, header, turn, extras, max_tokens, human, tools, notebook_enabled, emit=None, source=None):
-        receipts, steps = [], []
-        ledger = units = None
-
-        def run_step(history):
-            nonlocal ledger, units
-            step_turn, step_extras = turn, extras
-            if history:
-                step_extras, step_turn = split_turn_for_adapter(
-                    [*extras, {'role': 'user', 'content': turn.user_text}, *history])
-                self._check_prompt_size(header, step_turn, step_extras)
-            res, ledger, units = self._run_bridge_generate(
-                session, header, step_turn, step_extras, max_tokens, human_text=human, emit=emit)
-            steps.append(res)
-            return res
-
-        if notebook_enabled:
-            closed_turns = ()
-            if session.state is not None:
-                closed_turns = tuple(
-                    {'superseded_turn_id': tid}
-                    for idx in session.state.omega_view.superseded_by
-                    if (tid := session.turn_ids_by_source.get(str(session.state.unit_metas[idx].get('source_msg_id') or ''))) is not None
-                )
-            try:
-                _, receipts = run_notebook_assisted_turn(
-                    session.notebook, workspace_id=session.workspace_id,
-                    before_turn_id=session.turn_ids_by_source.get(source, session.max_ingested_turn_id + 1),
-                    closure_edges=closed_turns,
-                    run_step_fn=run_step, parse_output_fn=lambda result: parse_assistant_output(result.text, tools))
-            except (TypeError, ValueError) as exc:
-                raise HttpError(422, 'INVALID_NOTEBOOK_CALL', str(exc)) from exc
-        else:
-            run_step([])
-        return steps, ledger, units, dict(notebook_accessed=bool(receipts),
-                                       notebook_injected_chars=sum(r.injected_chars for r in receipts),
-                                       notebook_receipts=[asdict(r) for r in receipts])
+    def _answer_bridge(self, session, header, turn, extras, max_tokens, human, tools, emit=None, source=None):
+        _ = (tools, source)
+        res, ledger, units = self._run_bridge_generate(
+            session, header, turn, extras, max_tokens, human_text=human, emit=emit)
+        return [res], ledger, units, {}
 
     def prepare_bridge(self, payload: dict[str, Any], wire_request_bytes: int, request_arrived_ns=None) -> Callable[[], dict[str, Any]]:
         arrived = monotonic_ns() if request_arrived_ns is None else request_arrived_ns
@@ -984,12 +945,7 @@ class BridgeServerRuntime:
         workspace_id = payload.get('workspace_id', payload.get('workspaceId'))
         provider = str(payload.get('provider') or 'qwen27b-bridge')
         system = str(payload.get('system') or '')
-        notebook_enabled = payload.get('enable_raw_notebook') is True
         tools = list(payload.get('tools') or [])
-        if notebook_enabled:
-            tools = [t for t in tools if not (isinstance(t, dict) and isinstance(t.get('function', t), dict)
-                                              and t.get('function', t).get('name') == 'query_raw_notebook')]
-            tools.append(NOTEBOOK_TOOL_SCHEMA)
         max_tokens = self._parse_max_tokens(payload)
         try:
             header = build_fixed_header(system, tools)
@@ -1011,7 +967,7 @@ class BridgeServerRuntime:
                 self._check_publication(session, turns_to_sync, arrived)
                 session.last_header = header
                 steps, ledger, active_units, lookup = self._answer_bridge(
-                    session, header, turn_input, extra_messages, max_tokens, human_text, tools, notebook_enabled, emit, source)
+                    session, header, turn_input, extra_messages, max_tokens, human_text, tools, emit, source)
                 telemetry = _compute_telemetry(
                     'bridge', session_id, steps,
                     structurer_ms=0.0,
@@ -1068,7 +1024,6 @@ class BridgeServerRuntime:
         raw_tools = payload.get('tools')
         if raw_tools is not None and (not isinstance(raw_tools, list) or any(not isinstance(t, dict) for t in raw_tools)):
             raise HttpError(400, 'INVALID_REQUEST', 'tools must be a list of objects')
-        prewarm_notebook = payload.get('prewarm_notebook') is True
         turns = self._collect_completed_turns(payload)
         _check_dim2_messages(str(raw_system or '') + '\n' + str(workspace_id or session_id), [], turns)
         session = self._get_or_create_session(session_id, workspace_id)
@@ -1084,15 +1039,6 @@ class BridgeServerRuntime:
                     base_tools = []
                     header = session.last_header or build_fixed_header(base_sys, base_tools)
                 headers_to_warm = [header]
-                if prewarm_notebook:
-                    nb_tools = [t for t in base_tools if not (
-                        isinstance(t, dict) and isinstance(t.get('function', t), dict)
-                        and t.get('function', t).get('name') == 'query_raw_notebook'
-                    )]
-                    nb_tools.append(NOTEBOOK_TOOL_SCHEMA)
-                    nb_header = build_fixed_header(base_sys, nb_tools)
-                    if nb_header.sha256() != header.sha256():
-                        headers_to_warm.append(nb_header)
                 structurer_ms, compile_ms, synced_ids, already_synced_ids = self._sync_bridge_turns(
                     session, turns, headers_to_warm[0]
                 )
@@ -1151,8 +1097,7 @@ class BridgeServerRuntime:
             raise HttpError(400, 'INVALID_REQUEST', 'prompt or question is required')
         system = str(payload.get('system') or _PROBE_SYSTEM_DEFAULT)
         max_tokens = self._parse_max_tokens(payload, default=256)
-        notebook_enabled = payload.get('enable_raw_notebook') is True
-        tools = [NOTEBOOK_TOOL_SCHEMA] if notebook_enabled else []
+        tools: list[dict[str, Any]] = []
         header = build_fixed_header(system, tools)
         turn_input = SingleTurnInput(user_text=prompt)
         self._check_prompt_size(header, turn_input, [])
@@ -1163,7 +1108,7 @@ class BridgeServerRuntime:
             with self.inference_lock:
                 self._check_publication(session, turns_to_sync, arrived)
                 steps, ledger, active_units, lookup = self._answer_bridge(
-                    session, header, turn_input, [], max_tokens, prompt, tools, notebook_enabled)
+                    session, header, turn_input, [], max_tokens, prompt, tools)
                 assertions = self._active_assertions(session)
             telemetry = _compute_telemetry(
                 'bridge-probe', session_id, steps,

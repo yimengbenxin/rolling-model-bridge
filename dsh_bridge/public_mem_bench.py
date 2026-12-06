@@ -1,9 +1,11 @@
-"""Run, resume, merge, and grade public memory comparisons."""
+"""Run, resume, merge, and grade Enterprise Conflict-Resolution Knowledge-Base benchmarks (MemoryAgentBench-CR)."""
+
+from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
-from itertools import groupby
+from http.client import IncompleteRead
 import json
 from math import log1p
 import os
@@ -12,34 +14,177 @@ import re
 from statistics import mean
 import sys
 from tempfile import NamedTemporaryFile
-from typing import Any, Mapping, NamedTuple, Sequence
+from time import perf_counter, sleep
+from typing import Any, Mapping, Sequence
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
 from uuid import uuid4
 
-from dsh_bridge.benchmark_runner import ContextWindowExceeded, http_post_stream_or_json, trash_path
-from dsh_bridge.blind_judge import grade_blind_three_votes
+from dsh_bridge.blind_judge import grade_blind_three_votes, trash_path
 from dsh_bridge.public_datasets import SUPPORTED_BENCHMARKS, PublicQuestion, load_public_corpora
 from rolling.sandbox_suites import assert_no_dim2_leakage, build_rolling_suites
 
-SUPPORTED_ARMS = ('base', 'native', 'bm25', 't4', 'bridge', 'bridge_notebook')
-BENCHMARKS = (*SUPPORTED_BENCHMARKS, 'otome_chatter')
-_BRIDGE_ARMS = {'bridge', 'bridge_notebook'}
+SUPPORTED_ARMS = ('base', 'native', 'bm25', 't4', 'bridge')
+BENCHMARKS = SUPPORTED_BENCHMARKS
 _SYSTEM = 'Answer the question concisely and directly.'
 _TOKEN = re.compile(r'[a-z0-9]+|[\u4e00-\u9fff]')
 _ANSWER_TOKEN = re.compile(r'#[a-z0-9]+|(?<![a-z0-9])-\d+(?:\.\d+)?|\d+\.\d+|[a-z0-9]+|[\u4e00-\u9fff]')
-_LOCOMO_LIST_ITEM = re.compile(r'(?:\b(?:[A-Za-z]{3,9} \d{1,2}|\d{1,2} [A-Za-z]{3,9}),\s*\d{4}\b|[^,])+')
-_ABSTENTION = re.compile(
-    r"\b(?:not (?:mentioned|provided|specified|stated|given|enough information)|"
-    r"(?:do not|don't) know|(?:cannot|can't) (?:answer|tell|determine)|"
-    r"no (?:information|mention)|unknown|unanswerable|insufficient information)\b"
-)
-_LOCOMO_OFFICIAL_ABSTENTION = re.compile(r'\b(?:not mentioned|no information available)\b')
-_CHINESE_ABSTENTION = re.compile(r'未提及|没有提到|未载明|对话中没有|不知道|无法确定|无相关信息|未知')
-_NEGATED_ABSTENTION = re.compile(r'\b(?:not|never)\s+(?:unknown|unanswerable)\b|(?:并非|不是|并不)(?:未知|不知道|未提及)')
-_SPECULATION = re.compile(r'\b(?:but|however|maybe|perhaps|probably|possibly|guess|might|could be)\b|但|不过|可能|也许|猜')
-_OPTION = re.compile(
-    r'^\s*(?:[:=-]\s*)?\(?([A-D])\)?(?=[.)]|\s*$|\s+(?:is|because)\b|(?<=[B-D])\s)|'
-    r'\b(?:answer|option|choice|match)\s*(?:is\b|[:=–-]|\s)\s*\(?([A-D])\)?(?!\w)', re.I)
-_OPTION_LIST = re.compile(r'[.)]?\s*(?:or\b|and\b|/|,)\s*(?:(?:option|choice)\s+)?\(?[A-D]\)?(?!\w)', re.I)
+
+
+class ContextWindowExceeded(RuntimeError):
+    pass
+
+
+def _no_proxy_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _auth_headers(auth_token: str = '') -> dict[str, str]:
+    token = (auth_token or '').strip()
+    return {'Authorization': f'Bearer {token}'} if token else {}
+
+
+def _json_response(raw: str) -> dict[str, Any]:
+    if raw.strip() in ('', '""'):
+        raise ConnectionError('Incomplete SSE/JSON response without terminal result')
+    obj = json.loads(raw)
+    if obj.get('type') == 'error':
+        if obj.get('code') == 'CONTEXT_WINDOW_EXCEEDED':
+            raise ContextWindowExceeded(obj['message'])
+        raise RuntimeError(f"Server JSON error ({obj.get('code', 'ERROR')}): {obj.get('message', '')}")
+    return obj
+
+
+def _parse_sse_lines(raw_text: str) -> dict[str, Any]:
+    text_parts: list[str] = []
+    deltas: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    telemetry: dict[str, Any] | None = None
+    usage: dict[str, Any] | None = None
+    finish_reason: dict[str, Any] | None = None
+    events: list[dict[str, Any]] = []
+    data_buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal telemetry, usage, finish_reason
+        if not data_buf:
+            return
+        payload_str = '\n'.join(data_buf).strip()
+        data_buf.clear()
+        if not payload_str or payload_str == '[DONE]':
+            return
+        try:
+            evt = json.loads(payload_str)
+        except json.JSONDecodeError as exc:
+            if finish_reason is None:
+                raise ConnectionError('Incomplete SSE/JSON response without terminal result') from exc
+            raise
+        if not isinstance(evt, dict):
+            return
+        events.append(evt)
+        etype = evt.get('type')
+        if etype == 'result':
+            for blk in (evt.get('blocks') or ()):
+                if not isinstance(blk, dict):
+                    continue
+                if blk.get('type') == 'text' and isinstance(blk.get('text'), str):
+                    text_parts.append(blk['text'])
+                elif blk.get('type') == 'tool-call':
+                    tool_calls.append(blk)
+            if isinstance(evt.get('telemetry'), dict):
+                telemetry = evt['telemetry']
+            if isinstance(evt.get('usage'), dict):
+                usage = evt['usage']
+            finish_reason = {'kind': 'tool-calls' if tool_calls else 'stop'}
+        elif etype in ('text_delta', 'text-delta'):
+            deltas.append(evt.get('text', evt.get('delta', '')))
+        elif etype == 'error':
+            if evt.get('code') == 'CONTEXT_WINDOW_EXCEEDED':
+                raise ContextWindowExceeded(evt['message'])
+            raise RuntimeError(f"Server SSE error ({evt.get('code', 'ERROR')}): {evt.get('message', '')}")
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.rstrip('\r')
+        if line == '':
+            flush()
+        elif line.startswith('data:'):
+            data_buf.append(line[5:].lstrip())
+    flush()
+    if finish_reason is None:
+        raise ConnectionError('Incomplete SSE/JSON response without terminal result')
+    return {
+        'text': ''.join(text_parts or deltas),
+        'tool_calls': tool_calls,
+        'telemetry': telemetry,
+        'usage': usage,
+        'finish_reason': finish_reason,
+        'events_count': len(events),
+    }
+
+
+def _read_http(req, timeout_s: float, parse, *, retryable: bool):
+    opener = _no_proxy_opener()
+    last_attempt = 4 if retryable else 0
+    for attempt in range(last_attempt + 1):
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                return parse((resp.headers.get('Content-Type') or '').lower(),
+                             resp.read().decode('utf-8', errors='replace'))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and 'application/json' in exc.headers.get('Content-Type', ''):
+                error = json.loads(exc.read())
+                if error.get('code') == 'CONTEXT_WINDOW_EXCEEDED':
+                    raise ContextWindowExceeded(error['message']) from exc
+            if exc.code not in (408, 429, 500, 502, 503, 504, 520, 522, 524, 530) or attempt == last_attempt:
+                raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError, IncompleteRead):
+            if attempt == last_attempt:
+                raise
+        sleep(min(12, 2 ** attempt))
+
+
+def http_post_stream_or_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    auth_token: str = '',
+    timeout_s: float = 180.0,
+) -> dict[str, Any]:
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream, application/json',
+        **_auth_headers(auth_token),
+    }
+    req = urllib.request.Request(url, data=body_bytes, method='POST', headers=headers)
+    t0 = perf_counter()
+
+    def parse(content_type: str, raw_text: str):
+        if ('text/event-stream' in content_type or raw_text.lstrip().startswith(('data:', ':'))
+                or '\ndata:' in raw_text):
+            return _parse_sse_lines(raw_text)
+        obj = _json_response(raw_text)
+        text = str(obj.get('text') or obj.get('answer') or obj.get('output_text') or '')
+        return {
+            'text': text,
+            'tool_calls': obj.get('tool_calls') or [],
+            'telemetry': obj.get('telemetry') if isinstance(obj.get('telemetry'), dict) else None,
+            'usage': obj.get('usage') if isinstance(obj.get('usage'), dict) else None,
+            'finish_reason': obj.get('finish_reason'),
+            'raw_json': obj,
+            'events_count': 1,
+        }
+
+    path = urlsplit(url).path
+    turns = payload.get('bridge_delta_turns', ())
+    retryable = path == '/v1/bridge/probe' or (
+        path == '/v1/bridge/ingest' and bool(turns) and all(turn.get('msg_id') for turn in turns)
+    )
+    parsed = _read_http(req, timeout_s, parse, retryable=retryable)
+    parsed['wire_request_bytes'] = len(body_bytes)
+    parsed['client_wall_ms'] = round((perf_counter() - t0) * 1000.0, 2)
+    return parsed
 
 
 def bm25_select(texts: Sequence[str], query: str, *, top_k: int = 8, ranked: bool = False) -> list[str]:
@@ -64,87 +209,32 @@ def bm25_select(texts: Sequence[str], query: str, *, top_k: int = 8, ranked: boo
     return [texts[index] for index in (chosen if ranked else sorted(chosen))]
 
 
-def _normalize(text):
+def _normalize(text: str) -> str:
     text = re.sub(r'(?<=[a-z])-(?=[a-z])', '', text.lower())
     return ' '.join(token for token in _ANSWER_TOKEN.findall(text) if token not in ('a', 'an', 'the'))
-
-
-def _f1(prediction, gold, *, stem=False):
-    def tokens(text):
-        words = _normalize(text).split()
-        if stem:
-            words = [re.sub(r'(?:ing|ed|s)$', '', re.sub(r'ies$', 'y', word))
-                     if len(word) > 3 else word for word in words]
-        return Counter(words)
-
-    predicted, expected = tokens(prediction), tokens(gold)
-    size = sum(predicted.values()) + sum(expected.values())
-    return 2 * sum((predicted & expected).values()) / size if size else 0.0
 
 
 def score_deterministic(bench: str, question: Mapping[str, Any], prediction: str) -> dict[str, Any]:
     if bench not in BENCHMARKS:
         raise ValueError(f'Unknown benchmark: {bench}')
-    if bench == 'personamem_v2':
-        reply = prediction.strip().lower()
-        options = question['mcq_options'] or {}
-        letters = {letter for letter, text in options.items() if text.strip().lower() == reply}
-        matches = list(_OPTION.finditer(prediction))
-        letters.update((match[1] or match[2]).upper() for match in matches)
-        parsed = len(letters) == 1 and not any(_OPTION_LIST.match(prediction, match.end()) for match in matches)
-        return {'score': float(parsed and question['correct_letter'] in letters), 'parsed': parsed}
-    if question['abstention']:
-        reply = prediction.lower().replace('’', "'")
-        abstains = _ABSTENTION.search(reply) or _CHINESE_ABSTENTION.search(reply)
-        lure = _normalize(question.get('adversarial_answer', ''))
-        strict = float(bool(abstains and not _NEGATED_ABSTENTION.search(reply)
-                            and not _SPECULATION.search(reply, abstains.end())
-                            and not (lure and f' {lure} ' in f' {_normalize(reply)} ')))
-        if question.get('qtype') == 'cat5_adversarial':
-            return dict(score=strict, official_cat5_score=float(bool(_LOCOMO_OFFICIAL_ABSTENTION.search(reply))))
-        return {'score': strict}
     answers = question['answers']
     kind = question['qtype']
-    if bench == 'otome_chatter' and kind == 'exact_count':
-        counts = set(re.findall(r'[-+]?\d+(?:\.\d+)?|[零一二三四五六七八九十两]+(?=\s*句)', prediction))
-        return {'score': float(prediction.strip(' \n。！!') in answers or bool(counts and counts <= set(answers)))}
-    if bench == 'otome_chatter' and kind == 'persona':
-        return {'score': float(all(answer in prediction for answer in answers))}
-    if bench == 'memory_agent_bench':
-        markers = r'answer:|label:' if kind.startswith('icl_') else r'answer:'
-        candidates = {_normalize(prediction), _normalize(re.split(markers, prediction, flags=re.I)[-1])}
-        gold = [_normalize(answer) for answer in answers]
-        if kind.startswith(('factconsolidation_', 'eventqa_', 'ruler_')):
-            matched = any(f' {answer} ' in f' {candidate} ' for answer in gold if answer for candidate in candidates)
-        else:
-            matched = any(answer in candidates for answer in gold if answer)
-        return {'score': float(matched)}
-    if bench == 'locomo':
-        if kind == 'cat1':
-            parts = _LOCOMO_LIST_ITEM.findall(prediction) or ['']
-            score = max(mean(max(_f1(part, gold, stem=True) for part in parts)
-                             for gold in (_LOCOMO_LIST_ITEM.findall(answer) or [''])) for answer in answers)
-        else:
-            score = max(_f1(prediction, answer.split(';', 1)[0] if kind == 'cat3' else answer, stem=True)
-                        for answer in answers)
-        return {'score': score}
-    normalized = _normalize(prediction)
-    return {'score': max(1.0 if (gold := _normalize(answer)) and f' {gold} ' in f' {normalized} '
-                         else _f1(prediction, answer) for answer in answers)}
+    markers = r'answer:|label:' if kind.startswith('icl_') else r'answer:'
+    candidates = {_normalize(prediction), _normalize(re.split(markers, prediction, flags=re.I)[-1])}
+    gold = [_normalize(answer) for answer in answers]
+    if kind.startswith(('factconsolidation_', 'eventqa_', 'ruler_')):
+        matched = any(f' {answer} ' in f' {candidate} ' for answer in gold if answer for candidate in candidates)
+    else:
+        matched = any(answer in candidates for answer in gold if answer)
+    return {'score': float(matched)}
 
 
-def _question_prompt(question, *, legacy_cat5_hint=False):
-    date = question['question_date']
-    prompt = (f'Current Date: {date}\n' if date else '') + question['question']
-    if options := question['mcq_options']:
-        prompt += '\n' + '\n'.join(f'{letter}. {options[letter]}' for letter in 'ABCD')
-        prompt += '\nReply with ONLY the option letter (A, B, C, or D).'
-    elif legacy_cat5_hint and question['qtype'] == 'cat5_adversarial':
-        prompt += "\nIf the information is not mentioned in the conversation, say 'Not mentioned in the conversation'."
-    return prompt
+def _question_prompt(question: Mapping[str, Any]) -> str:
+    date_s = question['question_date']
+    return (f'Current Date: {date_s}\n' if date_s else '') + question['question']
 
 
-def _atomic_write(path, lines):
+def _atomic_write(path: Path, lines):
     with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -157,11 +247,11 @@ def _atomic_write(path, lines):
             raise
 
 
-def _write_json(path, value):
+def _write_json(path: Path, value: Any) -> None:
     _atomic_write(path, [json.dumps(value, ensure_ascii=False, indent=2) + '\n'])
 
 
-def _read_json(path):
+def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding='utf-8'))
 
 
@@ -169,62 +259,17 @@ def _prediction_lines(rows):
     return (json.dumps(row, ensure_ascii=False) + '\n' for row in rows)
 
 
-def _prediction_rows(path):
+def _prediction_rows(path: Path) -> list[dict[str, Any]]:
     with path.open(encoding='utf-8') as stream:
         return [json.loads(line) for line in stream if line.strip()]
 
 
-def _prediction_key(row):
+def _prediction_key(row: Mapping[str, Any]) -> tuple[Any, Any, Any]:
     return row['arm'], row['corpus_id'], row['qid']
 
 
-class _OtomeCorpus(NamedTuple):
-    bench: str
-    corpus_id: str
-    chunks: tuple[tuple[str, str], ...]
-    questions: tuple[PublicQuestion, ...]
-    messages: tuple[dict, ...]
-
-
-def build_otome_chatter_corpora() -> list[_OtomeCorpus]:
-    phrase = '宝宝我好想你'
-    corpora = []
-    for extra in (0, 1):
-        cid = f'otome-{extra + 1}'
-        chatter = (('user', phrase), ('assistant', '我也想你。'), ('user', phrase),
-                   ('assistant', '我在呢。'), ('user', '今天忙完了。'))
-        dialogue = (
-            (6, 'user', '你叫月见，叫我小月亮，用亲昵语气说晚安。工作区约定：只用中文，简短回答。'),
-            (6, 'user', phrase),
-            (6, 'assistant', '小月亮，月见在这里。'),
-            *((6, role, content) for role, content in chatter * 2),
-            (7, 'user', '宝宝，我好想你！'),
-            (7, 'user', '！'.join([phrase] * 3)),
-            (7, 'assistant', phrase),
-            (7, 'user', f'{phrase}，顺便说下我下周二飞东京'),
-            (7, 'user', phrase if extra else '明早还要开会。'),
-            (8, 'user', phrase),
-            *((8, role, content) for role, content in chatter * 2),
-            (8, 'assistant', '我来陪你。'),
-        )
-        messages = tuple(dict(msg_id=f'{cid}:{i}', turn_id=i, role=role, speaker_ref=role,
-                              source_kind=role, content=content, timestamp=f'2026-12-{day:02d}T12:{i:02d}:00+08:00')
-                         for i, (day, role, content) in enumerate(dialogue, 1))
-        chunks = tuple((m['timestamp'], f"[{m['timestamp']}] {m['speaker_ref']}: {m['content']}") for m in messages)
-        questions = tuple(dict(qid=kind, qtype=kind, question=q, question_date='2026-12-08T13:00:00+08:00',
-                               answers=answers, abstention=False, mcq_options=None, correct_letter='')
-                          for kind, q, answers in (
-                              ('exact_count', '我昨天说了多少句『宝宝我好想你』？',
-                               [str(5 + extra), '五六'[extra]]),
-                              ('mixed_recall', '我下周二去哪？', ['东京']),
-                              ('persona', '用你记得的身份和称呼，给我一句晚安。', ['月见', '小月亮', '晚安']),
-                          ))
-        corpora.append(_OtomeCorpus('otome_chatter', cid, chunks, questions, messages))
-    return corpora
-
-
-def _summarize(metadata, rows, arms):
-    results = {arm: {} for arm in arms}
+def _summarize(metadata: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], arms: Sequence[str]) -> dict[str, Any]:
+    results: dict[str, dict[tuple[Any, Any], Mapping[str, Any]]] = {arm: {} for arm in arms}
     for row in rows:
         results.setdefault(row['arm'], {})[(row['corpus_id'], row['qid'])] = row
     metrics = {}
@@ -240,20 +285,14 @@ def _summarize(metadata, rows, arms):
             by_qtype={kind: mean(scores) for kind, scores in by_qtype.items()},
             item_count=len(items), mean_query_input_tokens=tokens / len(items) if items else None,
             total_query_input_tokens=tokens,
-            total_ingest_ms=sum(ingest.get(cid, 0.0) for cid in corpus_ids) if arm in _BRIDGE_ARMS | {'t4'} else 0.0,
+            total_ingest_ms=sum(ingest.get(cid, 0.0) for cid in corpus_ids) if arm in {'bridge', 't4'} else 0.0,
         )
-        if arm in _BRIDGE_ARMS:
-            accessed = [row['notebook_accessed'] for row in items.values() if 'notebook_accessed' in row]
-            metrics[arm]['archive_access_rate'] = mean(accessed) if accessed else None
-            metrics[arm]['notebook_injected_chars'] = sum(row.get('notebook_injected_chars', 0) for row in items.values())
         if arm == 't4':
             by_mode = defaultdict(list)
             for row in items.values():
                 by_mode[row.get('t4_mode', 'unknown')].append(row['score'])
             metrics[arm]['by_t4_mode'] = {mode: dict(item_count=len(scores), overall_score=mean(scores))
                                           for mode, scores in by_mode.items()}
-        if cat5 := [row['official_cat5_score'] for row in items.values() if 'official_cat5_score' in row]:
-            metrics[arm].update(official_cat5_score=mean(cat5), strict_blind_cat5_score=None)
         for reference, metric in (('base', 'net_benefit_vs_base'), ('native', 'net_value_vs_native'),
                                   ('t4', 'bridge_minus_t4')):
             if reference == 't4' and arm != 'bridge':
@@ -274,7 +313,7 @@ def _summarize(metadata, rows, arms):
 
 def _parse_subset_ids(raw: Any) -> list[str]:
     if isinstance(raw, dict):
-        for key in ('questions', 'personas', 'subset_ids', 'ids'):
+        for key in ('questions', 'subset_ids', 'ids'):
             if isinstance(raw.get(key), list):
                 raw = raw[key]
                 break
@@ -283,7 +322,7 @@ def _parse_subset_ids(raw: Any) -> list[str]:
     parsed: list[str] = []
     for item in raw:
         if isinstance(item, dict):
-            val = next((item.get(k) for k in ('question_id', 'persona_id', 'sample_id', 'corpus_id', 'id')
+            val = next((item.get(k) for k in ('question_id', 'sample_id', 'corpus_id', 'id')
                         if item.get(k) not in (None, '')), None)
             if val is None:
                 raise ValueError('Subset entry dict missing ID field')
@@ -298,35 +337,25 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
                          subset_ids_path: Path | None = None, limit_corpora: int | None = None,
                          shard_index: int = 0, num_shards: int = 1, max_tokens: int = 256,
                          max_context_chars: int = 800000, t4_char_budget: int = 120000,
-                         timeout_s: float = 600.0, legacy_cat5_hint: bool = False,
-                         ingest_batch_size: int = 8) -> dict[str, Any]:
+                         timeout_s: float = 600.0, ingest_batch_size: int = 8) -> dict[str, Any]:
     if not arms or set(arms) - set(SUPPORTED_ARMS) or len(set(arms)) != len(arms):
         raise ValueError('Expected a nonempty set of supported arms')
     if not 0 <= shard_index < num_shards or min(max_tokens, max_context_chars, t4_char_budget, ingest_batch_size) < 1:
         raise ValueError('Invalid shard index, shard count, or token/context/ingest budget')
+    if data_path is None:
+        raise ValueError('A public dataset path is required')
     subset = _parse_subset_ids(_read_json(subset_ids_path)) if subset_ids_path is not None else None
-    if bench == 'otome_chatter':
-        build_rolling_suites()
-        corpora = [corpus for corpus in build_otome_chatter_corpora()
-                   if subset is None or corpus.corpus_id in subset][:limit_corpora]
-        if not corpora or (limit_corpora is not None and limit_corpora < 1):
-            raise ValueError('No Otome corpora selected or nonpositive corpus limit')
-    else:
-        if data_path is None:
-            raise ValueError('A public dataset path is required')
-        corpora = load_public_corpora(bench, data_path, subset_ids=subset, limit_corpora=limit_corpora)
-    lures = {(c.corpus_id, q['qid']): q['adversarial_answer']
-             for c in corpora for q in c.questions if q.get('adversarial_answer')}
+    corpora = load_public_corpora(bench, data_path, subset_ids=subset, limit_corpora=limit_corpora)
     if len({corpus.corpus_id for corpus in corpora}) != len(corpora) or any(
         len({q['qid'] for q in corpus.questions}) != len(corpus.questions) for corpus in corpora
     ):
         raise ValueError('Duplicate corpus or question ID')
     fingerprint = sha256()
-    for line in _prediction_lines([*corpora, *sorted(lures.items())]):
+    for line in _prediction_lines(corpora):
         fingerprint.update(line.encode('utf-8'))
     metadata = dict(bench=bench, data_sha256=fingerprint.hexdigest(), run=dict(
         arms=list(arms), shard_index=shard_index, num_shards=num_shards, max_tokens=max_tokens,
-        max_context_chars=max_context_chars, t4_char_budget=t4_char_budget, legacy_cat5_hint=legacy_cat5_hint))
+        max_context_chars=max_context_chars, t4_char_budget=t4_char_budget))
     corpora = corpora[shard_index::num_shards]
     metadata['coverage'] = [[corpus.corpus_id, q['qid']] for corpus in corpora for q in corpus.questions]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -349,7 +378,7 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
     completed = {_prediction_key(row) for row in rows}
     lines = list(_prediction_lines(rows))
 
-    def post(route, payload):
+    def post(route: str, payload: dict[str, Any]):
         return http_post_stream_or_json(f'{server_url.rstrip("/")}/v1/{route}', payload,
                                         auth_token=auth_token, timeout_s=timeout_s)
 
@@ -365,13 +394,9 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
         texts = [text for _, text in corpus.chunks]
         native = '\n'.join(texts)[-max_context_chars:] if 'native' in pending_arms else ''
         active: list[str] = []
-        if pending_arms & (_BRIDGE_ARMS | {'t4'}):
+        if pending_arms & {'bridge', 't4'}:
             run_ingest_ms = 0.0
             turns = [
-                dict(grp[0], messages=grp, tool_outcomes=[])
-                for _, items in groupby(getattr(corpus, 'messages', ()), key=lambda m: m['turn_id'])
-                for grp in (list(items),)
-            ] or [
                 dict(turn_id=i, msg_id=f'{session_id}:{i}', timestamp=ts, user_text=text,
                      assistant_text='', tool_outcomes=[])
                 for i, (ts, text) in enumerate(corpus.chunks, 1)
@@ -379,7 +404,6 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
             for start in range(0, max(1, len(turns)), ingest_batch_size):
                 receipt = post('bridge/ingest', dict(
                     session_id=session_id, workspace_id=session_id, system=_SYSTEM,
-                    prewarm_notebook=('bridge_notebook' in pending_arms) and (start + ingest_batch_size >= len(turns)),
                     prior_turn_history_chars=0, bridge_delta_turns=turns[start:start + ingest_batch_size],
                 ))['raw_json']
                 active = receipt['addressable_rendered'] if 'addressable_rendered' in receipt else receipt['active_rendered']
@@ -390,25 +414,18 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
         t4_full = '\n'.join(active) if 't4' in pending_arms else ''
         for arm in arms:
             for q in pending_by_arm[arm]:
-                prompt = _question_prompt(q, legacy_cat5_hint=legacy_cat5_hint)
+                prompt = _question_prompt(q)
                 assert_no_dim2_leakage(prompt)
-                extra = {}
-                if arm in _BRIDGE_ARMS:
-                    notebook = arm == 'bridge_notebook'
+                extra: dict[str, Any] = {}
+                if arm == 'bridge':
                     response = post('bridge/probe', dict(
                         session_id=session_id, system=_SYSTEM, max_tokens=max_tokens,
-                        prompt=prompt, prior_turn_history_chars=0, enable_raw_notebook=notebook,
+                        prompt=prompt, prior_turn_history_chars=0,
                     ))
                     raw = response['raw_json']
                     history = raw.get('prior_turn_history_chars')
                     if isinstance(history, bool) or history != 0:
                         raise RuntimeError('Bridge probe did not report zero prior_turn_history_chars')
-                    if notebook and not {'notebook_accessed', 'notebook_injected_chars'} <= raw.keys():
-                        raise RuntimeError('Notebook probe did not report notebook access metrics')
-                    extra = dict(notebook_accessed=raw.get('notebook_accessed', False),
-                                 notebook_injected_chars=raw.get('notebook_injected_chars', 0))
-                    if not notebook and any(extra.values()):
-                        raise RuntimeError('Bridge probe accessed the disabled notebook')
                 else:
                     arm_payload = dict(session_id=f'{session_id}:{arm}', system=_SYSTEM, max_tokens=max_tokens)
                     prefix = native if arm == 'native' else t4_full if arm == 't4' else ''
@@ -419,9 +436,7 @@ def run_public_benchmark(*, bench: str, data_path: Path | None = None, server_ur
                             {'role': 'user', 'content': prompt},
                         ]
                     else:
-                        context = ''
-                        if arm == 'bm25':
-                            context = '\n'.join(bm25_select(texts, q['question'], top_k=8))
+                        context = '\n'.join(bm25_select(texts, q['question'], top_k=8)) if arm == 'bm25' else ''
                         content = f'{context}\n\n{prompt}' if context else prompt
                         arm_payload['messages'] = [{'role': 'user', 'content': content}]
                     if arm == 't4':
@@ -517,24 +532,15 @@ def grade_public_with_blind_judge(summary_or_dir: Path, *, out_dir: Path | None 
         raise ValueError('No public benchmark predictions to grade')
     build_rolling_suites()
     items, candidate_arms = [], {}
-    grades, cat5_grades = defaultdict(list), defaultdict(list)
+    grades = defaultdict(list)
     for index, row in enumerate(rows):
-        if row.get('parsed'):
-            grades[row['arm']].append(row['score'])
-            continue
         candidate = f'candidate-{index}'
         question = _question_prompt(row)
         required, *alternatives = row['answers']
-        errors = []
+        errors: list[str] = []
         if row['abstention']:
             required, alternatives = 'State that the available information does not answer the question.', []
             errors = ['Assert an unsupported answer to the question.']
-        elif bench == 'otome_chatter' and row['qtype'] == 'persona':
-            name, nickname, farewell = row['answers']
-            required, alternatives = f'用亲昵的中文说{farewell}，自称{name}，称用户为{nickname}。', []
-        elif row['mcq_options']:
-            required = f"Choose only option {row['correct_letter']} ({required})."
-            errors = ['Choose a different option or give multiple possible answers.']
         for text in (question, row['prediction'], required, *alternatives):
             assert_no_dim2_leakage(text)
         candidate_arms[candidate] = row
@@ -547,16 +553,11 @@ def grade_public_with_blind_judge(summary_or_dir: Path, *, out_dir: Path | None 
         if votes.keys() != candidate_arms.keys() or len(votes) != len(report['verdicts']):
             raise RuntimeError('Blind judge returned missing, duplicate, or unknown verdict IDs')
         for candidate, row in candidate_arms.items():
-            passed = float(votes[candidate])
-            grades[row['arm']].append(passed)
-            if row['qtype'] == 'cat5_adversarial':
-                cat5_grades[row['arm']].append(passed)
+            grades[row['arm']].append(float(votes[candidate]))
     summary = _summarize(summary, rows, summary['arms'])
     for arm, metrics in summary['arms'].items():
         if report['calibration_passed'] and grades[arm]:
             metrics['blind_judge_acc'] = mean(grades[arm])
-        if cat5_grades[arm]:
-            metrics['strict_blind_cat5_score'] = mean(cat5_grades[arm])
     summary['calibration_passed'] = report['calibration_passed']
     _write_json(judge_dir / 'blind_judge_report.json', report)
     _write_json(summary_path, summary)
@@ -602,8 +603,8 @@ def check_public_gate(summary_or_dir: Path, *, max_drop: float = 0.05) -> dict[s
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description='Run public memory benchmarks')
-    parser.add_argument('--bench', choices=BENCHMARKS)
+    parser = argparse.ArgumentParser(description='Run Enterprise Knowledge-Base MemoryAgentBench-CR comparisons')
+    parser.add_argument('--bench', choices=BENCHMARKS, default='memory_agent_bench')
     parser.add_argument('--data-path', type=Path)
     parser.add_argument('--server-url')
     parser.add_argument('--out-dir', type=Path)
@@ -616,7 +617,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--max-context-chars', type=int, default=800000)
     parser.add_argument('--t4-char-budget', type=int, default=120000)
     parser.add_argument('--ingest-batch-size', type=int, default=8)
-    parser.add_argument('--legacy-cat5-hint', action='store_true')
     parser.add_argument('--timeout-s', type=float, default=600.0)
     parser.add_argument('--max-drop', type=float, default=0.05)
     mode = parser.add_mutually_exclusive_group()
@@ -657,7 +657,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arms=tuple(arm.strip() for arm in args.arms.split(',')), auth_token=token,
                 subset_ids_path=args.subset_ids, limit_corpora=args.limit_corpora, shard_index=args.shard_index,
                 num_shards=args.num_shards, max_tokens=args.max_tokens, max_context_chars=args.max_context_chars,
-                t4_char_budget=args.t4_char_budget, timeout_s=args.timeout_s, legacy_cat5_hint=args.legacy_cat5_hint,
+                t4_char_budget=args.t4_char_budget, timeout_s=args.timeout_s,
                 ingest_batch_size=args.ingest_batch_size)
     except (ValueError, RuntimeError, OSError, KeyError) as exc:
         message = str(exc).replace(token, '[redacted]') if token else str(exc)
