@@ -550,18 +550,74 @@ th { color: var(--fg-muted); font-weight: 600; font-size: 11px; }
 
 <script>
 const BOOT = __MONITOR_BOOT_JSON__;
+const INIT_SNAP = BOOT.initialSnapshot || (typeof window !== 'undefined' && window.__MB_EXPORTED_SNAPSHOT__) || null;
 const STATE = {
-  autoPoll: !BOOT.initialSnapshot,
-  steps: [],
+  autoPoll: !INIT_SNAP,
+  steps: (INIT_SNAP && INIT_SNAP.telemetry && Array.isArray(INIT_SNAP.telemetry.steps)) ? INIT_SNAP.telemetry.steps.slice() : [],
+  allOfflineSteps: (INIT_SNAP && INIT_SNAP.telemetry && Array.isArray(INIT_SNAP.telemetry.steps)) ? INIT_SNAP.telemetry.steps.slice() : [],
   since: 0,
-  lastMonitorState: null,
-  costComparison: null,
+  lastMonitorState: (INIT_SNAP && INIT_SNAP.state) || null,
+  costComparison: (INIT_SNAP && INIT_SNAP.cost_comparison) || null,
   turnSeq: 1,
 };
 
 const $ = id => document.getElementById(id);
 $('server-url').value = BOOT.defaultServerUrl || '';
 $('pricing-preset').value = BOOT.defaultPreset || 'qwen-27b';
+
+function currentPricing() {
+  const p = $('pricing-preset').value;
+  if (p === 'custom') {
+    return {
+      input_per_m: Math.max(0, parseFloat($('price-in').value || '0') || 0),
+      cached_input_per_m: Math.max(0, parseFloat($('price-cache').value || '0') || 0),
+      output_per_m: Math.max(0, parseFloat($('price-out').value || '0') || 0),
+    };
+  }
+  return (BOOT.presets && BOOT.presets[p]) || {input_per_m: 0.80, cached_input_per_m: 0.16, output_per_m: 2.40};
+}
+
+function computeCostComparisonJS(steps, pricing) {
+  let bridge = 0, native = 0, totalIn = 0, totalEq = 0, totalOut = 0, runningHist = 0;
+  const curve = [];
+  (steps || []).forEach((row, idx) => {
+    const t = row.serverTelemetry || row || {};
+    const inTok = Number(t.input_tokens || 0), hitTok = Number(t.cache_hit_tokens || 0), outTok = Number(t.output_tokens || 0);
+    const insp = t.bridge_inspector || {};
+    const eqTok = Number(insp.equivalent_bridge_tokens !== undefined ? insp.equivalent_bridge_tokens : Number(t.active_units || 0) * 96);
+    bridge += (Math.max(0, inTok - hitTok) * pricing.input_per_m + hitTok * pricing.cached_input_per_m + outTok * pricing.output_per_m) / 1000000.0;
+    const nativeIn = t.mode === 'standard' ? inTok : (inTok + Math.max(eqTok, runningHist));
+    native += (nativeIn * pricing.input_per_m + outTok * pricing.output_per_m) / 1000000.0;
+    runningHist += inTok + outTok;
+    totalIn += inTok; totalEq += eqTok; totalOut += outTok;
+    curve.push({step: idx + 1, bridge_cum_usd: bridge, native_cum_usd: native, mode: t.mode || ''});
+  });
+  return {
+    step_count: (steps || []).length, actual_bridge_usd: bridge, counterfactual_native_usd: native,
+    saved_usd: native - bridge, saved_ratio: native > 0 ? (native - bridge) / native : 0.0,
+    total_input_tokens: totalIn, total_equivalent_bridge_tokens: totalEq, total_output_tokens: totalOut, curve,
+  };
+}
+
+function isPureOfflineMode() {
+  if (baseUrl()) return false;
+  if (!INIT_SNAP) return false;
+  const proto = (typeof window !== 'undefined' && window.location) ? window.location.protocol : 'file:';
+  return proto === 'file:' || proto === 'blob:' || proto === 'data:';
+}
+
+function refreshOfflineLocalView() {
+  const sid = $('session-select').value;
+  const src = STATE.steps.length ? STATE.steps : STATE.allOfflineSteps;
+  const filtered = sid ? src.filter(s => s.sessionId === sid) : src;
+  STATE.costComparison = computeCostComparisonJS(filtered, currentPricing());
+  if (filtered.length) renderLatestStep();
+  else renderCostPanel();
+  if (isPureOfflineMode()) {
+    $('conn-badge').className = 'badge ok';
+    $('conn-badge').textContent = `离线战报已刷新 · 当前显示 ${filtered.length} 步`;
+  }
+}
 
 function pricingQuerySuffix() {
   const p = $('pricing-preset').value;
@@ -576,9 +632,13 @@ function pricingQuerySuffix() {
 
 $('pricing-preset').addEventListener('change', () => {
   $('custom-price-row').style.display = $('pricing-preset').value === 'custom' ? 'flex' : 'none';
-  pollOnce();
+  refreshOfflineLocalView();
+  if (!isPureOfflineMode()) pollOnce();
 });
-['price-in', 'price-cache', 'price-out'].forEach(id => $(id).addEventListener('change', pollOnce));
+['price-in', 'price-cache', 'price-out'].forEach(id => $(id).addEventListener('change', () => {
+  refreshOfflineLocalView();
+  if (!isPureOfflineMode()) pollOnce();
+}));
 
 function apiHeaders() {
   const h = {'Content-Type': 'application/json'};
@@ -848,6 +908,10 @@ function renderStateSnapshot(st) {
 }
 
 async function pollOnce() {
+  if (isPureOfflineMode()) {
+    refreshOfflineLocalView();
+    return;
+  }
   try {
     const sid = $('session-select').value;
     const qs = sid ? `?session_id=${encodeURIComponent(sid)}` : '';
@@ -878,13 +942,28 @@ async function pollOnce() {
       renderCostPanel();
     }
   } catch (err) {
-    $('conn-badge').className = 'badge warn';
-    $('conn-badge').textContent = '未连接: ' + err.message;
+    if (STATE.allOfflineSteps.length) {
+      STATE.steps = STATE.allOfflineSteps.slice();
+      refreshOfflineLocalView();
+    } else {
+      $('conn-badge').className = 'badge warn';
+      $('conn-badge').textContent = '未连接: ' + err.message;
+    }
   }
 }
 
 $('refresh-btn').addEventListener('click', pollOnce);
-$('session-select').addEventListener('change', () => { STATE.since = 0; STATE.steps = []; pollOnce(); });
+$('session-select').addEventListener('change', () => {
+  if (isPureOfflineMode() || STATE.allOfflineSteps.length) {
+    if (STATE.allOfflineSteps.length) STATE.steps = STATE.allOfflineSteps.slice();
+    refreshOfflineLocalView();
+    if (!isPureOfflineMode()) pollOnce();
+  } else {
+    STATE.since = 0;
+    STATE.steps = [];
+    pollOnce();
+  }
+});
 $('model-select').addEventListener('change', async () => {
   const mid = $('model-select').value;
   if (!mid) return;
