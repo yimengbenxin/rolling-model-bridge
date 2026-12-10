@@ -1,4 +1,4 @@
-"""输入：法规/SE 的 JSONL、法规 split、Rolling Parametric Memory Bridge v2.0 校准家族和固定种子。
+"""输入：法规/SE 的 JSONL、法规 split、RPMB-Spec 校准家族和固定种子。
 输出：records.json 的字段与元数据、questions.json 的 q/required/assertions、
 samples.json 的 support/distractors/drop_support、split.json 和含 SHA-256 的 manifest.json。
 断言与根因不匹配、锁定家族进入输入或无法构造替换记录时抛出 ValueError。
@@ -418,6 +418,7 @@ class OmegaLedgerView:
     superseded_by: dict[int, int]
     conflict_peers: dict[int, tuple[int, ...]]
     closure_edges: dict[int, tuple[int, ...]]
+    unresolved_revises: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _epistemic_rank(unit):
@@ -431,33 +432,52 @@ def _epistemic_rank(unit):
     return {'候选': 1, '根因未识别': 0, '不可知': 0}.get(unit.get('root_status'), 2)
 
 
+def _norm_peer_ids(raw):
+    items = (raw,) if isinstance(raw, str) else (raw or ())
+    return tuple(sorted({str(pid).strip() for pid in items if str(pid or '').strip()}))
+
+
 def _ledger_and_groups(units, t_ref, delta_w, known_at, *, frozen_view=False):
     dw = float(delta_w)
     if isinstance(delta_w, bool) or not math.isfinite(dw) or dw <= 0:
         raise ValueError(f'delta_w 必须为有限正数：{delta_w}')
-    groups, by_id = defaultdict(list), {}
+    groups, by_id = defaultdict(list), defaultdict(list)
     facts, ingests, visible, active = [], [], [], []
     ranks = [_epistemic_rank(u) for u in units]
     ref, known = parse_utc_interval_ns(t_ref), parse_utc_interval_ns(known_at)
     for i, u in enumerate(units):
         groups[u['conflict_key']].append(i)
         for key in ('unit_id', 'event_id'):
-            if u.get(key):
-                by_id[u[key]] = i
+            val = str(u.get(key) or '').strip()
+            if val and i not in by_id[val]:
+                by_id[val].append(i)
         fact, ingest = (parse_utc_interval_ns(u.get(k)) for k in ('t_fact', 't_ingest'))
         facts.append(fact)
         ingests.append(ingest)
         visible.append(not _interval_precedes(ref, fact or ingest)
                        and (not known or ingest is not None and not _interval_precedes(known, ingest)))
-        active.append(visible[i] and not _interval_precedes(parse_utc_interval_ns(u.get('valid_to')), ref))
+        vt = parse_utc_interval_ns(u.get('valid_to'))
+        expired = bool(_interval_precedes(vt, ref) or (vt is not None and ref is not None and vt == ref))
+        active.append(visible[i] and not expired)
 
     # Validate all declared edges, even when querying an earlier snapshot.
-    parents = {}
+    parents, unresolved_revises = {}, {}
     for i, u in enumerate(units):
-        targets = u.get('revises_ids') or ()
-        if isinstance(targets, str):
-            targets = (targets,)
-        parents[i] = {by_id[t] for t in targets if t in by_id}
+        raw_targets = u.get('revises_ids') or ()
+        if isinstance(raw_targets, str):
+            raw_targets = (raw_targets,)
+        targets = tuple(str(t).strip() for t in raw_targets if str(t or '').strip())
+        resolved, missing = set(), []
+        for t in targets:
+            hits = by_id.get(t)
+            if hits:
+                same_slot = [idx for idx in hits if units[idx]['conflict_key'] == u['conflict_key']]
+                resolved.update(same_slot or hits)
+            else:
+                missing.append(t)
+        if missing:
+            unresolved_revises[i] = tuple(missing)
+        parents[i] = resolved
         if not targets and u.get('event_kind') in ('replace', 'temp_override', 'retract'):
             for j in groups[u['conflict_key']]:
                 before = _interval_precedes(facts[j] or ingests[j], facts[i] or ingests[i])
@@ -477,15 +497,24 @@ def _ledger_and_groups(units, t_ref, delta_w, known_at, *, frozen_view=False):
                     past.add(i)
                     past.update(ancestors[i])
         ancestors[j] = past
+        permanent = units[j].get('event_kind') in ('replace', 'retract')
         for i in past:
             closure[i].append(j)
-            if active[j]:
+            if permanent or active[j]:
                 superseded[i] = j
     valid = [ok and i not in superseded and units[i].get('event_kind') != 'retract'
              for i, ok in enumerate(active)]
 
     def weight_leads(j, i):
-        gap = float(units[j]['max_scope_weight']) - float(units[i]['max_scope_weight'])
+        uj, ui = units[j], units[i]
+        if uj.get('instability_discounted') and uj.get('peer_conflict_discounted') and ui.get('peer_conflict_discounted'):
+            peers_j, peers_i = _norm_peer_ids(uj.get('peer_conflict_ids')), _norm_peer_ids(ui.get('peer_conflict_ids'))
+            if not (peers_j or peers_i):
+                return False
+            uid_j, uid_i = str(uj.get('unit_id') or '').strip(), str(ui.get('unit_id') or '').strip()
+            if (uid_i and uid_i in peers_j) or (uid_j and uid_j in peers_i):
+                return False
+        gap = float(uj['max_scope_weight']) - float(ui['max_scope_weight'])
         return gap > 0 and gap >= dw - 1e-12
 
     def crossed_clocks(j, i):
@@ -535,7 +564,7 @@ def _ledger_and_groups(units, t_ref, delta_w, known_at, *, frozen_view=False):
                                                                                   'temp_override'))
                         for i, u in enumerate(units))
     return (OmegaLedgerView(tuple(valid), executable, addressable, superseded, peers,
-                            {i: tuple(js) for i, js in closure.items()}),
+                            {i: tuple(js) for i, js in closure.items()}, unresolved_revises),
             {key: tuple(indices) for key, indices in groups.items()})
 
 
@@ -564,6 +593,7 @@ class CompiledBank:
     dedup_map: dict = field(default_factory=dict)
     compile_seconds: float = 0.0
     provenance_group_deltas: Mapping = field(default_factory=dict)
+    merge_mode: str = 'sum'
 
 
 def record(row, rca, is_root=False):
@@ -631,7 +661,7 @@ def _extract_context_provenance(context):
     return '；'.join(parts)
 
 
-def apply_peer_discount(unit, record, root):
+def apply_peer_discount(unit, record, root, *, peer_ids=()):
     """Apply the established conflict-peer instability penalty to compile metadata."""
     meta = record['metadata']
     meta['root_confidence'] = '低'
@@ -645,6 +675,12 @@ def apply_peer_discount(unit, record, root):
         unit['max_scope_weight'] = float(max(unit['scopes'].values()))
         carrier_weights = [float(b['w']) for b in meta['bindings'] if not b.get('why')]
         unit['carrier_weight'] = max(carrier_weights) if carrier_weights else unit['max_scope_weight']
+    unit['instability_discounted'] = True
+    meta['peer_conflict_discounted'] = True
+    unit['peer_conflict_discounted'] = True
+    if peers_tuple := _norm_peer_ids(peer_ids):
+        meta['peer_conflict_ids'] = peers_tuple
+        unit['peer_conflict_ids'] = peers_tuple
     unit['uncertain'] = True
     unit['rendered_text'] = render(record, root)
 
@@ -767,9 +803,14 @@ def _prepare_normalized_library_and_units(library, *, include_omega=True):
         }
         for name in ('workspace_id', 'subject_id', 'speaker_ref', 'source_msg_id', 'value_form',
                      'epistemic_state', 'scope_roles', 'event_kind', 'valid_to', 'event_id',
-                     'revises_ids', 'addressable_history'):
+                     'revises_ids', 'addressable_history', 'calendar_ts_known', 'provenance_status', 'causal_kind'):
             if name in rec:
                 unit[name] = rec[name]
+        for flag in ('instability_discounted', 'peer_conflict_discounted'):
+            if meta.get(flag):
+                unit[flag] = True
+        if peers_tuple := _norm_peer_ids(meta.get('peer_conflict_ids')):
+            unit['peer_conflict_ids'] = peers_tuple
         items.append((unit, rec, root))
 
     if not items:
@@ -781,7 +822,7 @@ def _prepare_normalized_library_and_units(library, *, include_omega=True):
 
     for idx in peer_conflicts:
         u, rec, root = items[idx]
-        apply_peer_discount(u, rec, root)
+        apply_peer_discount(u, rec, root, peer_ids=tuple(items[p][0]['unit_id'] for p in conflict_peers_init[idx]))
 
     out = []
     for u, _, _ in items:
@@ -980,7 +1021,7 @@ def load_train_partition(path):
 
 def structure_release(release_dir, client):
     """发布原文及逐项来源 → 完整两阶段记录；任何条目校验失败时整批报错。"""
-    from fb0.structure import (REGULATION_RCA_FIELDS, analyze, dispatch, structure_regulation,
+    from v5.eco_api import (REGULATION_RCA_FIELDS, analyze, dispatch, structure_regulation,
                                unexpected_regulation_number, validate_result)
     from v4.build_v4 import build_one
     from v5.materials import nums
@@ -1125,7 +1166,7 @@ _UNIT_NORM = {
     ) for alias in aliases
 }
 _NUM_UNIT_RE = re.compile(
-    r'(?<![A-Za-z0-9_.-])(-?\d+(?:,\d{3})*(?:\.\d+)?)(?!-\d)\s*'
+    r'(?<![A-Za-z0-9_.-])(-?\d+(?:,\d{3})*(?:\.\d+)?)(?!\d|\.\d|-\d)\s*'
     r'(°\s*[CFcf]|[%％]|(?:(?i:kpa|mpa|pa|bar|minutes?|mins?|min|seconds?|secs?|sec|ms|hours?|hrs?|hr|'
     r'days?|months?|years?|weeks?|volts?|mm|cm|km|um|µm|μm|rpm|khz|mhz|hz|kw|mw|kv|mv|ma|kg|mg|ml|ohm)|'
     r'[mshgVvWwLlAΩ])(?![A-Za-z])|'
@@ -1133,7 +1174,7 @@ _NUM_UNIT_RE = re.compile(
     r'帕|伏|瓦|秒|克|升|米|年|月|日|天|周|次|个|人|项|处|倍|度|级)?'
 )
 _ZH_NUM_UNIT_RE = re.compile(
-    r'([零〇一二两三四五六七八九十百千万亿]+)\s*(亿元|万元|元|年|月|日|天|小时|分钟|秒|个|人|次|米|毫米|厘米|千克|公斤|吨|项|处|倍|％|%|度|级)'
+    r'([零〇一二两三四五六七八九十百千万亿]+)\s*(亿元|万元|元|年|个月|月|日|天|小时|分钟|秒|个|人|次|米|毫米|厘米|千克|公斤|吨|项|处|倍|％|%|度|级)'
 )
 _FAITHFUL_NEG_RE = re.compile(
     r'不得|不应|不能|禁止|严禁|不准|不允许|不可|不是|并非|没有|无需|无须|不成立|不会|不可行|不采用|不使用|免除|未(?=[a-z0-9\u4e00-\u9fff])'
@@ -1169,6 +1210,8 @@ def _norm_space(text):
 
 
 def _zh_to_num(text):
+    if len(text) >= 2 and all(ch in _ZH_DIGITS for ch in text):
+        return ''.join(str(_ZH_DIGITS[ch]) for ch in text).lstrip('0') or '0'
     total = section = digit = 0
     for ch in text:
         if ch in _ZH_DIGITS:
@@ -1314,7 +1357,7 @@ def check_faithful(record, root, text, *, cross_lingual=False):
     scope_text = re.sub(r'\s*[:：]\s*', ':', text_norm)
     if any(re.sub(r'\s*[:：]\s*', ':', _norm_space(b['scope'])) not in scope_text for b in info['bindings']):
         mismatch.append('scope')
-    weights = {f'{float(x):.4g}' for x in re.findall(r'(?<![A-Za-z0-9_.-])\d+(?:\.\d+)?(?!-\d)', unicodedata.normalize('NFKC', text))}
+    weights = {f'{float(x):.4g}' for x in re.findall(r'(?<![A-Za-z0-9_.-])\d+(?:\.\d+)?(?!\d|\.\d|-\d)', unicodedata.normalize('NFKC', text))}
     if any(f"{float(b['w']):.4g}" not in weights for b in info['bindings']):
         mismatch.append('weight')
     ts_text = text_norm.replace('/', '-')
@@ -1334,7 +1377,7 @@ def bilingual_panel(seed, n=8, client=None, *, slot_dir=None):
     if not holdout_libs or not holdout_qs:
         raise ValueError('holdout 分区库或题目为空')
     if client is None:
-        from fb0.structure import client_at
+        from v5.eco_api import client_at
         client = client_at((Path(slot_dir) if slot_dir is not None else ROOT / 'data/slot') / 'bilingual-cache', backend='eco')
 
     aid_to_fam = {aid: fam for fam, lib in holdout_libs.items() for aid in lib['records']}

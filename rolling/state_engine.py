@@ -26,8 +26,9 @@ _RELATIONS = {'充要条件': ('充要', True, True), '充分条件': ('充分',
 _COMPILE_FIELDS = ('empirical_hidden', 'private_residual', 'target_module', 'concept_views', 'entity_cue',
                    'canonical_action', 'value_form', 'epistemic_state', 'scope_roles', 'speaker_ref',
                    'subject_id', 'workspace_id', 'source_msg_id', 'event_kind', 'valid_to', 'clauses',
-                   'event_id', 'revises_ids')
-_RECEIPT_SCOPES = (('factory', '使用工厂'), ('device', '设备'), ('tool', '工具'),
+                   'event_id', 'revises_ids', 'calendar_ts_known', 'provenance_status', 'causal_kind')
+_COMPILE_FIELDS += ('seq_order', 'char_span', 'proposition_root_key', 'confidence', 'start_turn_id', 'end_turn_id')
+_RECEIPT_SCOPES = (('factory', '使用企业'), ('device', '设备'), ('tool', '工具'),
                    ('service', '服务'), ('module', '模块'), ('environment', '环境'))
 
 
@@ -71,6 +72,9 @@ class RollingBridgeState:
     compiled_at_ns: int
     published_monotonic_ns: int = 0
     version: int = 0
+    omega_watermark_seq: int = -1
+    pending_seqs: tuple[int, ...] = ()
+    ctx_pool: Any = None
 
     @property
     def addressable_metas(self) -> tuple[dict, ...]:
@@ -79,6 +83,94 @@ class RollingBridgeState:
     @property
     def exec_valid_ids(self) -> frozenset[str]:
         return frozenset(u['unit_id'] for u, ok in zip(self.unit_metas, self.omega_view.exec_valid_mask, strict=True) if ok)
+
+    def resolve_omega(self, *, valid_at: str | None = None, known_at: str | None = None):
+        t_ref = valid_at if valid_at is not None else _default_t_ref(self.unit_metas)
+        return build_omega_ledger(self.unit_metas, t_ref=t_ref, known_at=known_at)
+
+
+def advance_contiguous_watermark(current_watermark, completed_seqs) -> tuple[int, tuple[int, ...]]:
+    """Retain out-of-order completions; a missing sequence can never advance the prefix."""
+    if type(current_watermark) is not int or current_watermark < -1:
+        raise ValueError('Watermark must be a contiguous prefix starting at -1')
+    pending = set(completed_seqs)
+    if any(type(seq) is not int or seq < 0 for seq in pending):
+        raise ValueError('Completed sequences must be nonnegative integers; gaps cannot be forced')
+    pending = {seq for seq in pending if seq > current_watermark}
+    while current_watermark + 1 in pending:
+        current_watermark += 1
+        pending.remove(current_watermark)
+    return current_watermark, tuple(sorted(pending))
+
+
+def build_dual_track_view(state, *, purpose='current_norm', valid_at=None, known_at=None):
+    """Project the canonical Ω ledger onto atom references, never onto physical context chunks."""
+    from .hyper_bridge import DualTrackBankView
+
+    slots = [v.hyper_slot for v in state.compiled_by_route.get('H', {}).values() if not str(v.unit_id).endswith(':root')]
+    if state.ctx_pool is not None:
+        slots.extend(state.ctx_pool.slots)
+    metas = [u for u in state.unit_metas if u.get('seq_order', 0) <= state.omega_watermark_seq]
+    t_ref = valid_at if valid_at is not None else _default_t_ref(metas)
+    omega = build_omega_ledger(metas, t_ref=t_ref, known_at=known_at)
+    historical = purpose in ('history', 'prior_norm')
+    mask = omega.addressable_mask if historical else omega.valid_mask
+    valid = {u['unit_id']: ok for u, ok in zip(metas, mask, strict=True)}
+    groups = {u['unit_id']: str(u['conflict_key']) for u in metas}
+    edges = {}
+    for i, revisions in omega.closure_edges.items():
+        for j in revisions:
+            # Reuse Ω to distinguish expired temporary edges from permanent tombstones.
+            edge = build_omega_ledger([metas[i], dict(metas[j], revises_ids=[metas[i]['unit_id']])],
+                                     t_ref=t_ref, known_at=known_at)
+            edges[metas[i]['unit_id'], metas[j]['unit_id']] = not historical and 0 in edge.superseded_by
+    return DualTrackBankView(tuple(slots), valid, edges, groups, state.omega_watermark_seq)
+
+
+def _default_t_ref(unit_metas: Sequence[Mapping[str, Any]]) -> str | None:
+    if not unit_metas:
+        return None
+    times = (u['t_fact'] if parse_utc_interval_ns(u.get('t_fact')) else u.get('t_ingest') for u in unit_metas)
+    return max(times, key=lambda t: parse_utc_interval_ns(t) or ())
+
+
+def render_clean_atom(unit_meta: Mapping[str, Any]) -> str:
+    """Render a concise single-line proposition preserving original language without render() boilerplate."""
+    claim = ' '.join(str(unit_meta.get('claim_text') or '').split()).strip()
+    canonical = ' '.join(str(unit_meta.get('canonical_value') or '').split()).strip()
+    subject = ' '.join(str(unit_meta.get('subject_id') or unit_meta.get('population') or '').split()).strip()
+    if subject == '当轮任务':
+        subject = ''
+    slot = str(unit_meta.get('conflict_slot') or unit_meta.get('attribute') or '').strip()
+    if not slot:
+        ck = unit_meta.get('conflict_key')
+        if isinstance(ck, tuple) and len(ck) >= 2:
+            slot = str(ck[1] or '').strip()
+    if (slot == claim
+            or slot.startswith(('slot_', 'fact:', 'css_var:', 'const:', 'dom_id:', 'persona:', 'taboo:',
+                                'format:', 'constraint:', 'layout:', 'interaction:'))
+            or slot in ('target_file', 'offline_policy', 'dom_structure')):
+        slot = ''
+    header_parts: list[str] = []
+    if unit_meta.get('calendar_ts_known') is not False:
+        t_fact = str(unit_meta.get('t_fact') or '').strip()
+        valid_to = str(unit_meta.get('valid_to') or '').strip()
+        if t_fact and t_fact != '不可知':
+            header_parts.append(f'[{t_fact}..{valid_to})' if valid_to else f'[{t_fact}]')
+    label = ' | '.join(part for part in (subject, slot) if part)
+    if label:
+        header_parts.append(label)
+    body = claim
+    if canonical and canonical.casefold() not in body.casefold():
+        body = f'{body} => {canonical}' if body else canonical
+    cause = ' '.join(str(unit_meta.get('root_cause') or '').split()).strip()
+    if (cause and cause != '不可知' and not cause.lower().startswith('stated_event:')
+            and cause.casefold() not in body.casefold()):
+        body = f'{body} — {cause}' if body else cause
+    prefix = ' '.join(header_parts)
+    if prefix and body:
+        return f'{prefix}: {body}'
+    return body or prefix
 
 
 @dataclass(frozen=True)
@@ -159,16 +251,19 @@ def _digest(value):
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=tensor_digest).encode()).hexdigest()
 
 
-def _check_material(value):
+def check_material(value):
     if isinstance(value, str):
         assert_no_dim2_leakage(value)
     elif isinstance(value, dict):
         for key, item in value.items():
-            _check_material(key)
-            _check_material(item)
+            check_material(key)
+            check_material(item)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _check_material(item)
+            check_material(item)
+
+
+_check_material = check_material
 
 
 def extract_turn_assertions(event: RollingTurnEvent, existing_library: dict | None = None, *,
@@ -215,9 +310,10 @@ def extract_turn_assertions(event: RollingTurnEvent, existing_library: dict | No
     canonical = str(structured.get('canonical_value', assertion))
     identity = [population, attribute, canonical]
     prior_records = (existing_library or {}).get('records', {})
-    source_msg_id = str(structured.get('source_msg_id') or event.turn_id)
+    source_msg_id = ('' if structured.get('provenance_status') == 'unresolved'
+                     else str(structured.get('source_msg_id') or event.turn_id))
     event_id = str(structured.get('event_id') or '')
-    version_identity = event_id or (event.turn_id, event.timestamp, source_msg_id, identity)
+    version_identity = (event_id, tuple(identity)) if event_id else (event.turn_id, event.timestamp, source_msg_id, identity)
     unit_id = 'rolling-' + _digest(version_identity)
     root_id = unit_id + ':root'
     if unit_id in prior_records:
@@ -225,7 +321,8 @@ def extract_turn_assertions(event: RollingTurnEvent, existing_library: dict | No
     timestamp = event.timestamp
     matching_evidence = [r for r in prior_records.values() if list(r.get('evidence_identity', ())) == identity]
     evidence_sources = {str(r['source_msg_id']) for r in matching_evidence if r.get('source_msg_id')}
-    evidence_sources.add(source_msg_id)
+    if source_msg_id:
+        evidence_sources.add(source_msg_id)
     evidence_count = len(evidence_sources)
     explicit_state = str(structured.get('epistemic_state') or '')
     event_kind = str(structured.get('event_kind') or 'establish')
@@ -268,6 +365,8 @@ def extract_turn_assertions(event: RollingTurnEvent, existing_library: dict | No
                   source_msg_id=source_msg_id, event_id=event_id,
                   canonical_value=canonical, evidence_count=evidence_count, root_type=root_type,
                   epistemic_state=epistemic_state, event_kind=event_kind)
+    record.setdefault('start_turn_id', event.turn_id)
+    record.setdefault('end_turn_id', event.turn_id)
     if structured.get('conflict_key'):
         record['conflict_slot'] = str(structured['conflict_key'])
     ensure_admission_discounts(record, canonical_root)
@@ -291,13 +390,18 @@ def step_update_batch(state: RollingBridgeState | None, events: Sequence[Rolling
         library['roots'].update(receipt.roots)
 
     metas, _, _ = prepare_compiler_library(library, include_omega=False)
-    times = (u['t_fact'] if parse_utc_interval_ns(u['t_fact']) else u['t_ingest'] for u in metas)
-    t_ref = max(times, key=lambda t: parse_utc_interval_ns(t) or ())
-    for unit in metas:
+    t_ref = _default_t_ref(metas)
+    for sequence, unit in enumerate(metas):
         record = library['records'][unit['unit_id']]
         unit.update({key: record[key] for key in (*_COMPILE_FIELDS, 'root_type', 'canonical_value',
                                                   'evidence_count') if key in record})
+        unit.setdefault('seq_order', sequence)
         unit['weight'] = unit['max_scope_weight']
+        root_obj = library['roots'].get(record.get('root_id'))
+        cause = ' '.join(str(((root_obj or {}).get('R') or {}).get('cause') or '').split()).strip()
+        if cause and cause != '不可知':
+            unit['root_cause'] = cause
+        unit['clean_rendered_text'] = render_clean_atom(unit)
     omega = build_omega_ledger(metas, t_ref=t_ref)
     for index, peers in omega.conflict_peers.items():
         if len(peers) >= 2:
@@ -317,16 +421,23 @@ def step_update_batch(state: RollingBridgeState | None, events: Sequence[Rolling
     for kind, compile_value in compilers.items():
         previous = state.compiled_by_route.get(kind, {}) if state is not None else {}
         compiled[kind] = {digest: previous[digest] if digest in previous else compile_value(unit)
-                          for digest, unit in units}
-    gate_bank = gate_compiler([dict(metas[i], exec_valid=omega.exec_valid_mask[i]) for i in addressable])
+                          for digest, unit in units
+                          if not (kind == 'H' and str(unit['unit_id']).endswith(':root'))}
+    gate_bank = gate_compiler([
+        dict(metas[i], exec_valid=omega.exec_valid_mask[i], superseded=(i in omega.superseded_by))
+        for i in addressable
+    ])
     snapshot = _digest([[(event.turn_id, event.timestamp) for event in events], sorted(active_ids)])
     published = monotonic_ns()
     if next_prompt_monotonic_ns is not None and published >= next_prompt_monotonic_ns:
         raise RuntimeError('Bridge compilation missed the next prompt')
+    watermark, pending = advance_contiguous_watermark(state.omega_watermark_seq if state else -1,
+        (*(state.pending_seqs if state else ()), *(u['seq_order'] for u in metas)))
     return RollingBridgeState(snapshot, library, tuple(metas), omega,
                               compiled, gate_bank, tuple(sorted(active_ids - previous_active)),
                               tuple(sorted(previous_active - active_ids)), (perf_counter() - started) * 1000,
-                              time_ns(), published, (state.version if state is not None else 0) + 1)
+                              time_ns(), published, (state.version if state is not None else 0) + 1,
+                              watermark, pending, state.ctx_pool if state else None)
 
 
 def step_update(state: RollingBridgeState | None, event: RollingTurnEvent,

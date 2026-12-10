@@ -36,6 +36,7 @@ class AdapterForwardResult:
     prompt_tokens: int
     header_sha256: str
     cache_hit_tokens: int = 0
+    finish_reason: str = 'stop'
 
 
 class SessionRunner:
@@ -54,10 +55,13 @@ class SessionRunner:
         user = turn_input.user_text
         if turn_input.step_obs:
             user += '\n' + turn_input.step_obs
+            if turn_input.step_obs.lstrip().startswith('<tool_response>') and turn_input.user_text:
+                user += '\n\n' + turn_input.user_text
         return history, user
 
     def run_turn(self, header: FixedHeader, prompt_ids, user_span, stops, *, step_forward_fn, decode_tokens_fn,
-                 wash_fn=None, step_gate_fn=None, needs_wash=True, max_new_tokens=128) -> AdapterForwardResult:
+                 wash_fn=None, step_gate_fn=None, needs_wash=True, max_new_tokens=128,
+                 has_layer_delta: bool = False) -> AdapterForwardResult:
         """step_forward_fn(ids, observe, is_active) returns next-token logits.
 
         When supplied, observe(hidden) evaluates the gate at the probe point.
@@ -92,14 +96,45 @@ class SessionRunner:
         for index in range(max_new_tokens):
             ids = prompt_ids.new_tensor([generated[-1:]]) if generated else prompt_ids
             logits = step_forward_fn(ids, observe_hidden, is_active)
-            generated.append(int(logits.argmax()))
+            scores = logits.reshape(-1)
+            if stops and len(generated) >= 12:
+                banned = set()
+                n_gen = len(generated)
+                for period in range(1, min(128, n_gen // 2) + 1):
+                    reps = max(2, (11 + period) // period)
+                    if n_gen >= reps * period:
+                        unit = generated[-period:]
+                        if all(generated[-k * period:-(k - 1) * period] == unit for k in range(2, reps + 1)):
+                            if unit[0] not in stops and 0 <= unit[0] < scores.numel():
+                                banned.add(unit[0])
+                for plen, min_hits in ((16, 1), (10, 2)):
+                    if n_gen > plen:
+                        pfx = generated[-plen:]
+                        hits: dict[int, int] = {}
+                        for idx in range(n_gen - plen):
+                            if generated[idx:idx + plen] == pfx:
+                                nxt = generated[idx + plen]
+                                hits[nxt] = hits.get(nxt, 0) + 1
+                                if hits[nxt] >= min_hits and nxt not in stops and 0 <= nxt < scores.numel():
+                                    banned.add(nxt)
+                if banned:
+                    masked = scores.clone()
+                    for tok in banned:
+                        masked[tok] = float('-inf')
+                    if masked.isfinite().any():
+                        scores = masked
+            generated.append(int(scores.argmax()))
             now = perf_counter()
             if index == 0:
                 first = now
             fired += active
             if generated[-1] in stops:
                 break
-        wash_ms = wash_fn(generated) if fired and needs_wash and wash_fn is not None else 0.0
+        stopped = bool(generated and generated[-1] in stops)
+        wash_ms = (wash_fn(generated)
+                   if (fired or (has_layer_delta and step_gate_fn is None)) and needs_wash and wash_fn is not None
+                   else 0.0)
         return AdapterForwardResult(
             decode_tokens_fn(generated), generated, fired, wash_ms, (first - started) * 1000,
-            (len(generated) - 1) / max(now - first, 1e-9), prompt_ids.shape[1], fingerprint)
+            (len(generated) - 1) / max(now - first, 1e-9), prompt_ids.shape[1], fingerprint,
+            finish_reason='stop' if stopped else 'length')

@@ -2,13 +2,16 @@
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from hashlib import sha256
 from importlib.metadata import version
 from math import sqrt
 from pathlib import Path
 from statistics import median
+import threading
 from time import perf_counter
+from weakref import WeakKeyDictionary
 import argparse
 import json
 import re
@@ -23,6 +26,10 @@ MERGE_RULES = ('sum', 'anchor_sqrt', 'anchor_mean', 'iso_cap', 'repeat_first', '
 PROBE_MAX_NEW_TOKENS = 128
 UNRELATED_MAX_CHUNKS = 8
 _FORBIDDEN_MODULES = frozenset({'k_proj', 'v_proj'})
+_FORBIDDEN_COADAPT_MODULES = frozenset({'q_proj', 'k_proj', 'v_proj'})
+_ACTIVE_BASE_COADAPT: ContextVar[dict | None] = ContextVar('_ACTIVE_BASE_COADAPT', default=None)
+_BASE_COADAPT_LOCK = threading.Lock()
+_BASE_COADAPT_REGISTRY: WeakKeyDictionary = WeakKeyDictionary()
 _MODULE_SUFFIXES = {
     'down_proj': 'mlp.down_proj',
     'up_proj': 'mlp.up_proj',
@@ -180,8 +187,7 @@ def is_epistemic_hedged_unit(unit_meta, tau_w=0.35) -> bool:
     max_w = float(unit_meta.get('max_scope_weight', 1.0))
     if 'root_status' not in unit_meta:
         return bool(unit_meta.get('uncertain')) or max_w < float(tau_w)
-    return (unit_meta['root_status'] in ('候选', '根因未识别')
-            or (unit_meta.get('context_status') != '不可知' and max_w < float(tau_w)))
+    return unit_meta['root_status'] in ('候选', '根因未识别') or max_w < float(tau_w)
 
 
 def format_unit_for_compiler(unit_meta, omega_view=None, unit_idx=None) -> str:
@@ -422,19 +428,30 @@ def _cap_chunked_lora(a_mat, b_mat, chunks):
     return a_mat, filtered.to(b_mat.dtype)
 
 
-def _encode_chunks(model, chunks):
+def _encode_chunks_raw(model, chunks):
     import torch
     parts = []
     for chunk in chunks:
         tensor = torch.tensor([chunk], dtype=torch.long, device=model.device)
         weights, _ = model.generate_weights(tensor, torch.ones_like(tensor))
         parts.append(weights)
+    if not parts:
+        raise ValueError('输入分块为空')
+    return {name: {key: torch.cat([p[name][key] for p in parts], dim=0) for key in ('A', 'B')}
+            for name in parts[0]}
+
+
+def _encode_chunks(model, chunks):
+    chunks = list(chunks)
+    raw = _encode_chunks_raw(model, chunks)
+    if len(chunks) == 1:
+        return raw
     encoded = {}
-    for name in parts[0]:
-        # Move chunk next to rank, leaving layer (and batch) axes independent.
-        a, b = (torch.stack([p[name][key] for p in parts]).movedim(0, -3).flatten(-3, -2) for key in ('A', 'B'))
-        a, b = _cap_chunked_lora(a, b, len(parts))
-        encoded[name] = {key: mat.unflatten(-2, (len(parts), -1)).movedim(-3, 0).flatten(0, 1)
+    for name, pair in raw.items():
+        # Move chunk next to rank, leaving layer axes independent.
+        a, b = (pair[key].movedim(0, -3).flatten(-3, -2) for key in ('A', 'B'))
+        a, b = _cap_chunked_lora(a, b, len(chunks))
+        encoded[name] = {key: mat.unflatten(-2, (len(chunks), -1)).movedim(-3, 0)
                          for key, mat in (('A', a), ('B', b))}
     return encoded
 
@@ -559,11 +576,11 @@ def _install_d2l(model, tokenizer, group, data, arm, base_name, iso_cap_values):
     tick = perf_counter()
     with torch.inference_mode():
         if merge == 'repeat_first':
-            first = _encode_chunks(model, chunks[:1])
+            first = _encode_chunks_raw(model, chunks[:1])
             raw = {name: {key: tensor.repeat(k, 1, 1, 1) for key, tensor in pair.items()}
                    for name, pair in first.items()}
         else:
-            raw = _encode_chunks(model, chunks)
+            raw = _encode_chunks_raw(model, chunks)
         torch.cuda.synchronize(model.device)
         timing['encode'] = perf_counter() - tick
         tick = perf_counter()
@@ -624,7 +641,7 @@ def _calibrate_iso(model, tokenizer, data, base_name, out, pack_sha256, ckpt_sha
             k = len(chunks)
             if k > 3:
                 raise ValueError(f'iso_cap 校准库 {key} 块数 {k} 超过 3')
-            raw = _encode_chunks(model, chunks)
+            raw = _encode_chunks_raw(model, chunks)
             n_ctx_chunks = torch.tensor([k], dtype=torch.long, device=model.device)
             combined = model.combine_lora(raw, n_ctx_chunks, lora_bias=head_bias)
             lib_max = {}
@@ -719,7 +736,7 @@ def _decode_latent_to_lora(d2l_model, norm_lora_emb, addon=None, *, train_hypern
     layer_indices = [int(i) for i in hyper.layer_indices]
     lora_alpha = float(getattr(getattr(d2l_model, 'peft_config', None), 'lora_alpha', 1.0))
     s = sqrt(lora_alpha)
-    factor = s * float(getattr(d2l_model, 'user_defined_scaling', 1.0))
+    u_scale = float(getattr(d2l_model, 'user_defined_scaling', 1.0))
 
     with (torch.enable_grad() if train_hypernet else torch.no_grad()):
         head_p = next(hyper.head.parameters(), None)
@@ -737,8 +754,8 @@ def _decode_latent_to_lora(d2l_model, norm_lora_emb, addon=None, *, train_hypern
             a_all, b_all = pair['A'], pair['B']
             chunks = a_all.shape[0]
             for pos, layer_idx in enumerate(layer_indices):
-                a_mat = a_all[:, pos].reshape(-1, a_all.shape[-1]) * factor
-                b_mat = b_all[:, pos].reshape(-1, b_all.shape[-1]) * factor
+                a_mat = a_all[:, pos].reshape(-1, a_all.shape[-1]) * s
+                b_mat = b_all[:, pos].reshape(-1, b_all.shape[-1]) * (s * u_scale)
                 lora_dict[f'layers.{layer_idx}.{suffix}'] = _cap_chunked_lora(a_mat, b_mat, chunks)
         if bool(getattr(getattr(hyper, 'config', None), 'use_bias', False)):
             hb_map = hyper.get_head_bias()
@@ -786,6 +803,147 @@ def _load_d2l_model_from_file(weight_file, base_dir, d2l_repo_dir, base_name):
     return model, get_tokenizer(base_str)
 
 
+def _unit_token_ids(tokenizer, rendered_text, max_len):
+    ids = tokenizer.encode(str(rendered_text), add_special_tokens=False)
+    if not ids:
+        raise ValueError('输入单元分词为空')
+    if max_len is not None and int(max_len) > 0:
+        ids = ids[:int(max_len)]
+    return ids
+
+
+def build_lexical_token_basis(unembed, inv_rms, tokenizer, ids, *, nospace_cache=None, single_token_partner_only=False):
+    """冻结输出词向量与去空格首子词混合，经逆增益归一化后返回 [L, H]。"""
+    ids = [int(t) for t in ids]
+    if not ids:
+        raise ValueError('输入单元分词为空')
+    cache = nospace_cache if nospace_cache is not None else {}
+
+    def rms(x):
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True).clamp_min(1e-6))
+
+    unembed = unembed.detach()
+    u_norm = rms(unembed[ids].float())
+    for k_idx, tid in enumerate(ids):
+        if tid not in cache:
+            try:
+                s = tokenizer.decode([tid])
+            except Exception:
+                s = ''
+            partner = None
+            if isinstance(s, str) and len(s) > 1 and s[0] == ' ' and not s[1].isspace():
+                ns = tokenizer.encode(s[1:], add_special_tokens=False)
+                if (isinstance(ns, (list, tuple)) and ns
+                        and (not single_token_partner_only or len(ns) == 1)
+                        and 0 <= int(ns[0]) < unembed.shape[0] and int(ns[0]) != tid):
+                    partner = int(ns[0])
+            cache[tid] = partner
+        partner = cache[tid]
+        if partner is not None:
+            u_norm[k_idx] = rms(u_norm[k_idx] + 0.85 * rms(unembed[partner].float()))
+    return rms(u_norm * inv_rms.detach().float().to(u_norm.device))
+
+
+def tikhonov_inv_rms(w):
+    """尺度等变 Tikhonov 正则逆 RMSNorm 权重：阻尼近零死通道奇点（如 |w|=2.35e-3）并保持活跃通道 1/w。"""
+    wf = w.detach().float()
+    w2 = wf.square()
+    return wf / (w2 + (0.05 * w2.mean()).clamp_min(1e-6))
+
+
+def extract_lexical_basis(base_model, tokenizer, rendered_text, *, max_len=1024, single_token_partner_only=False):
+    ids = _unit_token_ids(tokenizer, rendered_text, max_len)
+    base_lm = _unwrap_causal_lm(base_model)
+    out_emb = base_lm.get_output_embeddings() if hasattr(base_lm, 'get_output_embeddings') else None
+    unembed = (out_emb.weight if out_emb is not None else base_lm.lm_head.weight).detach()
+    norm = getattr(getattr(base_lm, 'model', base_lm), 'norm', None)
+    w = getattr(norm, 'weight', None)
+    if w is None:
+        inv_rms = torch.ones(unembed.shape[1], device=unembed.device, dtype=torch.float32)
+    else:
+        w = w.detach().float()
+        if str(getattr(getattr(base_lm, 'config', None), 'model_type', '')).startswith('qwen3_5'):
+            w = 1.0 + w
+        inv_rms = tikhonov_inv_rms(w)
+    t_dict = getattr(tokenizer, '__dict__', None)
+    cache_key = '_d2l_nospace_single_cache' if single_token_partner_only else '_d2l_nospace_cache'
+    cache = t_dict.setdefault(cache_key, {}) if isinstance(t_dict, dict) else {}
+    return build_lexical_token_basis(
+        unembed, inv_rms, tokenizer, ids, nospace_cache=cache, single_token_partner_only=single_token_partner_only,
+    ).cpu()
+
+
+def build_symmetric_token_keys(unembed, inv_rms, tokenizer, ids, *, sym_cache=None):
+    """计算与解码侧同空间的对称空格伙伴单位词键 [L, H]（float32 CPU，独立缓存 _d2l_sym_partner_cache）。"""
+    import torch.nn.functional as F
+
+    ids = [int(t) for t in ids]
+    if not ids:
+        raise ValueError('输入单元分词为空')
+    if sym_cache is not None:
+        cache = sym_cache
+    else:
+        t_dict = getattr(tokenizer, '__dict__', None)
+        cache = t_dict.setdefault('_d2l_sym_partner_cache', {}) if isinstance(t_dict, dict) else {}
+
+    unembed = unembed.detach()
+    inv_rms_dev = inv_rms.detach().float().to(unembed.device)
+    vocab_n = int(unembed.shape[0])
+
+    def _e_raw(rows):
+        x = rows.float()
+        x = x * torch.rsqrt(x.square().mean(-1, keepdim=True).clamp_min(1e-6))
+        return F.normalize(x * inv_rms_dev, dim=-1)
+
+    keys = _e_raw(unembed[ids])
+    for k_idx, tid in enumerate(ids):
+        if tid not in cache:
+            partner = None
+            try:
+                s = tokenizer.decode([tid])
+            except Exception:
+                s = ''
+            if isinstance(s, str) and s:
+                if len(s) > 1 and s[0] == ' ' and not s[1].isspace():
+                    cand_text = s[1:]
+                elif not s[0].isspace() and s.isascii() and any(ch.isalnum() for ch in s):
+                    cand_text = ' ' + s
+                else:
+                    cand_text = None
+                if cand_text is not None:
+                    try:
+                        cand = tokenizer.encode(cand_text, add_special_tokens=False)
+                    except Exception:
+                        cand = None
+                    if (isinstance(cand, (list, tuple)) and len(cand) == 1
+                            and 0 <= int(cand[0]) < vocab_n and int(cand[0]) != tid):
+                        partner = int(cand[0])
+            cache[tid] = partner
+        partner = cache[tid]
+        if partner is not None and 0 <= partner < vocab_n:
+            keys[k_idx] = F.normalize(keys[k_idx] + _e_raw(unembed[partner]), dim=-1)
+    return keys.float().cpu()
+
+
+def extract_symmetric_token_keys(base_model, tokenizer, rendered_text, *, max_len=1024):
+    ids = _unit_token_ids(tokenizer, rendered_text, max_len)
+    base_lm = _unwrap_causal_lm(base_model)
+    out_emb = base_lm.get_output_embeddings() if hasattr(base_lm, 'get_output_embeddings') else None
+    unembed = (out_emb.weight if out_emb is not None else base_lm.lm_head.weight).detach()
+    norm = getattr(getattr(base_lm, 'model', base_lm), 'norm', None)
+    w = getattr(norm, 'weight', None)
+    if w is None:
+        inv_rms = torch.ones(unembed.shape[1], device=unembed.device, dtype=torch.float32)
+    else:
+        w = w.detach().float()
+        if str(getattr(getattr(base_lm, 'config', None), 'model_type', '')).startswith('qwen3_5'):
+            w = 1.0 + w
+        inv_rms = tikhonov_inv_rms(w)
+    t_dict = getattr(tokenizer, '__dict__', None)
+    cache = t_dict.setdefault('_d2l_sym_partner_cache', {}) if isinstance(t_dict, dict) else {}
+    return build_symmetric_token_keys(unembed, inv_rms, tokenizer, ids, sym_cache=cache)
+
+
 def extract_tap_hiddens(base_model, tokenizer, rendered_text, tap_layers, *, max_len=1024):
     """在冻结底座上无梯度抽取指定 tap_layers 的词元隐藏态 [n_taps, L, hidden_size]（普通可导下游张量）。"""
     import torch
@@ -796,13 +954,31 @@ def extract_tap_hiddens(base_model, tokenizer, rendered_text, tap_layers, *, max
     taps = tuple(int(l) for l in tap_layers)
     if not taps or any(l < 0 or l >= n_layers for l in taps):
         raise ValueError(f'tap_layers 越界：layers={taps}, n_layers={n_layers}')
-    ids = tokenizer.encode(str(rendered_text), add_special_tokens=False)
-    if not ids:
-        raise ValueError('输入单元分词为空')
-    if max_len is not None and int(max_len) > 0:
-        ids = ids[:int(max_len)]
+    ids = _unit_token_ids(tokenizer, rendered_text, max_len)
     h_map = slot_units._capture_hidden(base_lm, tokenizer, [ids], list(taps))[0]
     return torch.stack([h_map[l].detach().clone() for l in taps], dim=0)
+
+
+def extract_dp_hiddens(base_model, tokenizer, rendered_text, dp_layers, *, max_len=1024, also_tap_layers=None):
+    """单次 _BYPASS_LORA 底座前向抽取 down_proj 输入 [n_dp, L, d_in]，可选同轮返回 tap 隐藏态与词元 ID。"""
+    from slot import units as slot_units
+    layers = slot_units._base_layers(base_lm := _unwrap_causal_lm(base_model))
+    dps, taps = tuple(int(l) for l in dp_layers), (None if also_tap_layers is None else tuple(int(l) for l in also_tap_layers))
+    if not dps or any(not 0 <= l < len(layers) for l in dps) or (taps is not None and (not taps or any(not 0 <= l < len(layers) for l in taps))):
+        raise ValueError(f'dp_layers/tap_layers 越界：dp={dps}, tap={taps}, n_layers={len(layers)}')
+    ids, dp_cap, tap_cap = _unit_token_ids(tokenizer, rendered_text, max_len), {}, {}
+    handles = [*(layers[l].mlp.down_proj.register_forward_pre_hook(lambda _m, inp, lidx=l: dp_cap.__setitem__(lidx, inp[0][0, :len(ids)].detach().cpu().clone())) for l in set(dps)),
+               *(layers[l].register_forward_hook(lambda _m, _i, out, lidx=l: tap_cap.__setitem__(lidx, (out[0] if isinstance(out, tuple) else out)[0, :len(ids)].detach().cpu().clone())) for l in set(taps or ()))]
+    bypass_tok = slot_units._BYPASS_LORA.set(True)
+    try:
+        with torch.no_grad():
+            inp_t = torch.tensor([ids], dtype=torch.long, device=slot_units._model_device(base_lm))
+            base_lm(input_ids=inp_t, attention_mask=torch.ones_like(inp_t), use_cache=False)
+    finally:
+        slot_units._BYPASS_LORA.reset(bypass_tok)
+        [h.remove() for h in handles]
+    dp_stack = torch.stack([dp_cap[l] for l in dps], dim=0)
+    return dp_stack if taps is None else (torch.stack([tap_cap[l] for l in taps], dim=0), dp_stack, ids)
 
 
 def combine_track0_and_resampler(lora_0, head_bias_0, addon_lora, addon_bias, layer_indices):
@@ -878,12 +1054,175 @@ class EpistemicStateBasis(nn.Module):
                 for layer in self.init_kwargs['layer_indices']}
 
 
+def _resolve_submodule(layer_mod, subpath: str):
+    mod = layer_mod
+    for attr in subpath.split('.'):
+        mod = getattr(mod, attr)
+    return mod
+
+
+def _validate_coadapt_submodules(submodules):
+    if isinstance(submodules, (str, bytes)) or not submodules:
+        raise ValueError('ProviderBaseCoAdapter submodules 必须为非空子模块路径序列')
+    subs = tuple(str(s) for s in submodules)
+    if len(set(subs)) != len(subs):
+        raise ValueError(f'ProviderBaseCoAdapter submodules 存在重复项：{subs}')
+    for sub in subs:
+        parts = [p for p in sub.split('.') if p]
+        if not parts or any(p in _FORBIDDEN_COADAPT_MODULES for p in parts):
+            raise ValueError(f'硬约束禁止协同适配器触碰注意力 Q/K/V 模块：{sub}')
+    return subs
+
+
+def _coadapt_hook_fn(base_id: int, layer_idx: int, safe: str):
+    a_name, b_name = f'a_{layer_idx}_{safe}', f'b_{layer_idx}_{safe}'
+
+    def _hook(_mod, args, output):
+        from slot import units as slot_units
+        if slot_units._BYPASS_LORA.get():
+            return output
+        ctx = (_ACTIVE_BASE_COADAPT.get() or {}).get(base_id)
+        if ctx is None:
+            return output
+        adapter, mask_tuple = ctx
+        if adapter is None or (mask_tuple is not None and not any(mask_tuple)):
+            return output
+        a_p, b_p = getattr(adapter, a_name, None), getattr(adapter, b_name, None)
+        if a_p is None or b_p is None:
+            return output
+        x = args[0]
+        x_3d = x.unsqueeze(1) if x.dim() == 2 else (x if x.dim() == 3 else x.reshape(x.shape[0], -1, x.shape[-1]))
+        if mask_tuple is not None and len(mask_tuple) > 1 and x_3d.shape[0] != len(mask_tuple):
+            raise ValueError(f'输入批大小 {x_3d.shape[0]} 与 base_coadapt active_mask 长度 {len(mask_tuple)} 不一致')
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            delta = ((x_3d.float() @ a_p.to(x.device, torch.float32).T) @ b_p.to(x.device, torch.float32)).reshape(output.shape).to(output.dtype)
+        if mask_tuple is not None and len(mask_tuple) > 1 and not all(mask_tuple):
+            m_bool = torch.tensor(mask_tuple, device=x.device, dtype=torch.bool).view(-1, *([1] * (output.dim() - 1)))
+            return torch.where(m_bool, output + delta, output)
+        return output + delta
+
+    return _hook
+
+
+def _acquire_base_coadapt_hooks(base_lm, targets):
+    with _BASE_COADAPT_LOCK:
+        reg = _BASE_COADAPT_REGISTRY.setdefault(base_lm, {})
+        base_id = id(base_lm)
+        for key, target in targets.items():
+            if key in reg:
+                reg[key][1] += 1
+            else:
+                reg[key] = [target.register_forward_hook(_coadapt_hook_fn(base_id, key[0], key[1].replace('.', '_'))), 1]
+    return list(targets)
+
+
+def _release_base_coadapt_hooks(base_lm, keys):
+    with _BASE_COADAPT_LOCK:
+        reg = _BASE_COADAPT_REGISTRY.get(base_lm)
+        if not reg:
+            return
+        for key in keys:
+            if (slot := reg.get(key)) is not None:
+                slot[1] -= 1
+                if slot[1] <= 0:
+                    slot[0].remove()
+                    del reg[key]
+        if not reg:
+            _BASE_COADAPT_REGISTRY.pop(base_lm, None)
+
+
+class ProviderBaseCoAdapter(nn.Module):
+    """提供商出厂桥耦合后半层协同适配器（仅 o_proj/up_proj/down_proj，零原地改底座，ContextVar 逐样本掩码激活）。"""
+
+    def __init__(self, layer_indices, d_specs, *, rank=32,
+                 submodules=('self_attn.o_proj', 'mlp.up_proj', 'mlp.down_proj')):
+        super().__init__()
+        if isinstance(rank, bool) or int(rank) < 1:
+            raise ValueError(f'ProviderBaseCoAdapter rank 必须为正整数：{rank}')
+        subs = _validate_coadapt_submodules(submodules)
+        raw_layers = tuple(layer_indices)
+        layers = tuple(int(l) for l in raw_layers if not isinstance(l, bool) and int(l) >= 0)
+        if not layers or len(layers) != len(raw_layers) or len(set(layers)) != len(layers):
+            raise ValueError(f'ProviderBaseCoAdapter layer_indices 必须为非空无重复非负整数：{raw_layers}')
+        if not isinstance(d_specs, Mapping):
+            raise ValueError('ProviderBaseCoAdapter d_specs 必须为映射')
+        specs = {}
+        for sub in subs:
+            if sub not in d_specs or len(d_specs[sub]) != 2:
+                raise ValueError(f'ProviderBaseCoAdapter d_specs 缺少或格式错误：{sub}')
+            d_in, d_out = int(d_specs[sub][0]), int(d_specs[sub][1])
+            if d_in < 1 or d_out < 1:
+                raise ValueError(f'ProviderBaseCoAdapter 维度必须为正：{sub} -> {(d_in, d_out)}')
+            specs[sub] = (d_in, d_out)
+
+        self.layer_indices, self.submodules, self.rank, self.d_specs = layers, subs, int(rank), specs
+        self.init_kwargs = dict(layer_indices=layers, d_specs=dict(specs), rank=self.rank, submodules=subs)
+        for l in layers:
+            for sub in subs:
+                safe = sub.replace('.', '_')
+                d_in, d_out = specs[sub]
+                setattr(self, f'a_{l}_{safe}', nn.Parameter(nn.init.normal_(torch.empty(self.rank, d_in), std=1.0 / sqrt(d_in))))
+                setattr(self, f'b_{l}_{safe}', nn.Parameter(torch.zeros(self.rank, d_out)))
+
+    @classmethod
+    def from_base_model(cls, base_model, layer_indices=None, *, rank=32,
+                        submodules=('self_attn.o_proj', 'mlp.up_proj', 'mlp.down_proj')):
+        from slot import units as slot_units
+        subs = _validate_coadapt_submodules(submodules)
+        layers = slot_units._base_layers(_unwrap_causal_lm(base_model))
+        n_layers = len(layers)
+        if n_layers < 1:
+            raise ValueError('底座模型不含任何解码器层')
+        if layer_indices is None:
+            start_l = 0 if n_layers == 1 else min(n_layers - 1, max(1, n_layers // 2 + 1))
+            layer_indices = tuple(range(start_l, n_layers))
+        else:
+            raw = tuple(layer_indices)
+            if not raw or any(isinstance(l, bool) or not 0 <= int(l) < n_layers for l in raw):
+                raise ValueError(f'ProviderBaseCoAdapter layer_indices 越界：{raw}, n_layers={n_layers}')
+            layer_indices = tuple(int(l) for l in raw)
+        ref_layer = layers[layer_indices[0]]
+        d_specs = {sub: (int((m := _resolve_submodule(ref_layer, sub)).in_features), int(m.out_features)) for sub in subs}
+        return cls(layer_indices, d_specs, rank=rank, submodules=subs)
+
+    @contextmanager
+    def activate_for_model(self, base_model, active_mask=None):
+        from slot import units as slot_units
+        base_lm = _unwrap_causal_lm(base_model)
+        layers = slot_units._base_layers(base_lm)
+        mask_tuple = None if active_mask is None else tuple(bool(m) for m in active_mask)
+        if mask_tuple is not None and not mask_tuple:
+            raise ValueError('active_mask 不能为空')
+        targets = {}
+        for l in self.layer_indices:
+            if not 0 <= l < len(layers):
+                raise ValueError(f'ProviderBaseCoAdapter 层号越界：{l}, n_layers={len(layers)}')
+            for sub in self.submodules:
+                targets[(l, sub)] = _resolve_submodule(layers[l], sub)
+        acquired = _acquire_base_coadapt_hooks(base_lm, targets)
+        new_map = dict(_ACTIVE_BASE_COADAPT.get() or {})
+        new_map[id(base_lm)] = (self, mask_tuple)
+        tok = _ACTIVE_BASE_COADAPT.set(new_map)
+        try:
+            yield self
+        finally:
+            _ACTIVE_BASE_COADAPT.reset(tok)
+            _release_base_coadapt_hooks(base_lm, acquired)
+
+
 class D2LCompiler:
     """统一 D2L 编译器：兼容官方 S-h0、W-v2 全超网络、G 跨模块瓶颈头与 W-v3 并联双语四模块编译器。"""
 
     def __init__(self, d2l_model, tokenizer, *, mode='full_hypernet', addon_spec=None,
                  addon=None, target_modules=None, base_name='Qwen/Qwen3-4B-Instruct-2507',
-                 pins=None, tap_layers=None, epistemic_basis=None):
+                 pins=None, tap_layers=None, epistemic_basis=None, merge_mode: str | None = None,
+                 base_coadapt=None, demux_params=None):
+        from slot import units as slot_units
+
+        eff_mode = str(merge_mode or ('uass_coh' if mode == 'bilingual_resampler' else 'uass'))
+        if eff_mode not in slot_units.MERGE_MODES:
+            raise ValueError(f'无效的合并模式：{eff_mode}')
+        self.merge_mode = eff_mode
         self.d2l_model = d2l_model
         self.base_model = _unwrap_causal_lm(d2l_model)
         self.tokenizer = tokenizer
@@ -891,6 +1230,11 @@ class D2LCompiler:
         self.addon_spec = addon_spec
         self.addon = addon
         self.epistemic_basis = epistemic_basis
+        self.base_coadapt = base_coadapt
+        self.demux_params = (
+            dict(demux_params) if demux_params is not None
+            else (addon.demux_params_dict() if hasattr(addon, 'demux_params_dict') else None)
+        )
         self.target_modules = list(target_modules or ['down_proj'])
         self.base_name = base_name
         self.pins = dict(pins or {'max_chunk_len': 512, 'min_chunk_len': 25})
@@ -923,15 +1267,65 @@ class D2LCompiler:
             with torch.no_grad():
                 norm_emb = self.encode_latent(rendered_text, requires_grad=False)
                 lora_0, head_bias_0 = _decode_latent_to_lora(self.d2l_model, norm_emb, addon=None, train_hypernet=False)
-                taps = extract_tap_hiddens(self.base_model, self.tokenizer, rendered_text, self.tap_layers)
+                use_lex = getattr(self.addon, 'lex_dim', 0) > 0
+                is_v2 = bool(use_lex and getattr(self.addon, 'demux_v2', False))
+                cont = getattr(self.addon, 'cont_layers', ()) if (use_lex and not is_v2) else ()
+                taps, dp_hiddens, tok_ids = (
+                    extract_dp_hiddens(self.base_model, self.tokenizer, rendered_text, cont, also_tap_layers=self.tap_layers)
+                    if cont else (extract_tap_hiddens(self.base_model, self.tokenizer, rendered_text, self.tap_layers), None, None)
+                )
+                tok_embs = (
+                    extract_lexical_basis(
+                        self.base_model, self.tokenizer, rendered_text,
+                        max_len=taps.shape[-2], single_token_partner_only=is_v2,
+                    ) if use_lex else None
+                )
+                if use_lex and tok_ids is None:
+                    tok_ids = _unit_token_ids(self.tokenizer, rendered_text, taps.shape[-2])
+                sym_embs = (
+                    extract_symmetric_token_keys(self.base_model, self.tokenizer, rendered_text, max_len=taps.shape[-2])
+                    if is_v2 else None
+                )
             layer_indices = [int(i) for i in self.d2l_model.hypernet.layer_indices]
             with (torch.enable_grad() if requires_grad else torch.no_grad()):
-                addon_lora, addon_bias = self.addon(taps, layer_indices=layer_indices)
+                addon_kw = {}
+                if dp_hiddens is not None:
+                    addon_kw['dp_hiddens'] = dp_hiddens
+                if tok_ids is not None:
+                    addon_kw['tok_ids'] = tok_ids
+                if sym_embs is not None:
+                    addon_kw['sym_embs'] = sym_embs
+                addon_lora, addon_bias = self.addon(taps, layer_indices=layer_indices, tok_embs=tok_embs, **addon_kw)
                 return combine_track0_and_resampler(lora_0, head_bias_0, addon_lora, addon_bias, layer_indices)
 
         train_h = bool(requires_grad and self.mode == 'full_hypernet')
         norm_emb = self.encode_latent(rendered_text, requires_grad=train_h)
         return self.decode_latent(norm_emb, requires_grad=bool(requires_grad))
+
+    def shared_bias_bank(self, layer_indices=None):
+        """导出单一共享偏置字典 {layer_idx: (A_bf16_cpu, B_bf16_cpu)}（复用 peft_config.lora_alpha 权威倍率）。"""
+        import torch
+
+        hyper = getattr(self.d2l_model, 'hypernet', None)
+        has_t0 = hyper is not None and bool(getattr(getattr(hyper, 'config', None), 'use_bias', False))
+        has_add = (self.mode == 'bilingual_resampler' and self.addon is not None
+                   and hasattr(self.addon, 'dc_a_down_proj') and hasattr(self.addon, 'dc_b_down_proj'))
+        if not has_t0 and not has_add:
+            return {}
+        wanted = None if layer_indices is None else {int(l) for l in layer_indices}
+        with torch.no_grad():
+            tracks = []
+            if has_t0:
+                s = sqrt(float(getattr(getattr(self.d2l_model, 'peft_config', None), 'lora_alpha', 1.0)))
+                hb_map = hyper.get_head_bias()
+                entry = hb_map['down_proj'] if 'down_proj' in hb_map else next(iter(hb_map.values()))
+                tracks.append((entry['A'] * s, entry['B'] * s))
+            if has_add:
+                tracks.append((self.addon._norm_a(self.addon.dc_a_down_proj),
+                               self.addon._cap_b(self.addon.dc_b_down_proj)))
+            return {int(layer): tuple(torch.cat([f[pos].to(device='cpu', dtype=torch.bfloat16) for f in side])
+                                      for side in zip(*tracks, strict=True))
+                    for pos, layer in enumerate(hyper.layer_indices) if wanted is None or int(layer) in wanted}
 
 
 def load_d2l_compiler(ckpt_path_or_dir, base_dir, d2l_repo_dir=None, *,
@@ -948,7 +1342,9 @@ def load_d2l_compiler(ckpt_path_or_dir, base_dir, d2l_repo_dir=None, *,
     exp_sha = PINNED_CHECKPOINT_SHA256 if expected_base_sha256 is None else str(expected_base_sha256)
     addon, tap_layers = None, None
     manifest_pins = None
+    merge_mode = None
     epistemic_basis = None
+    base_coadapt = None
 
     if p.is_dir():
         manifest_path = p / 'compiler_manifest.json'
@@ -959,6 +1355,7 @@ def load_d2l_compiler(ckpt_path_or_dir, base_dir, d2l_repo_dir=None, *,
         if not isinstance(manifest, dict) or fmt_ver not in (1, 2):
             raise ValueError(f"compiler_manifest.json 格式版本无效：{fmt_ver if isinstance(manifest, dict) else type(manifest).__name__}")
         manifest_pins = manifest.get('pins')
+        merge_mode = manifest.get('merge_mode')
         if manifest_pins is not None and not isinstance(manifest_pins, dict):
             raise ValueError('compiler_manifest.json pins 必须是字典')
         mode = manifest.get('mode')
@@ -985,11 +1382,18 @@ def load_d2l_compiler(ckpt_path_or_dir, base_dir, d2l_repo_dir=None, *,
                 d2l_model, loaded_tok = _load_d2l_model_from_file(base_ckpt_raw, base_dir, d2l_repo_dir, BASE_MODEL_NAME)
                 tokenizer = loaded_tok if tokenizer is None else tokenizer
             payload = torch.load(weights_file, weights_only=True, map_location='cpu')
+            sd = payload['addon_state_dict']
             akw = dict(payload.get('addon_kwargs') or {})
             akw.pop('spec', None)
+            if mode == 'bilingual_resampler' and 'lex_dim' not in akw and 'lex_alpha' not in sd:
+                akw['lex_dim'] = 0
+            if mode == 'bilingual_resampler' and 'demux_lex' not in akw and 'demux_raw_params' in sd:
+                akw['demux_lex'] = True
+            if mode == 'bilingual_resampler' and 'demux_v2' not in akw:
+                akw['demux_v2'] = ('lex_role_proj.weight' in sd)
             addon = (AddonBottleneckHead(addon_spec, **akw) if mode == 'frozen_plus_addon'
                      else BilingualResamplerAddon(addon_spec, **akw))
-            addon.load_state_dict(payload['addon_state_dict'], strict=True)
+            addon.load_state_dict(sd, strict=True)
             addon = addon.to(device=d2l_model.device).eval()
             addon.requires_grad_(False)
             if mode == 'bilingual_resampler':
@@ -1020,6 +1424,19 @@ def load_d2l_compiler(ckpt_path_or_dir, base_dir, d2l_repo_dir=None, *,
             epistemic_basis = EpistemicStateBasis(**payload['init_kwargs'])
             epistemic_basis.load_state_dict(payload['state_dict'], strict=True)
             epistemic_basis.to(d2l_model.device).eval().requires_grad_(False)
+        if bc_file := manifest.get('base_coadapt_file'):
+            if bc_file != 'base_coadapt.pt':
+                raise ValueError('无效的底座协同适配器文件名')
+            bc_path = p / bc_file
+            expected_bc = manifest.get('base_coadapt_sha256')
+            if (bc_path.is_symlink() or not bc_path.is_file()
+                    or not isinstance(expected_bc, str) or not expected_bc
+                    or _file_sha256(bc_path) != expected_bc):
+                raise ValueError(f'底座协同适配器文件缺失或摘要不符：{bc_path}')
+            bc_payload = torch.load(bc_path, weights_only=True, map_location='cpu')
+            base_coadapt = ProviderBaseCoAdapter(**bc_payload['init_kwargs'])
+            base_coadapt.load_state_dict(bc_payload['state_dict'], strict=True)
+            base_coadapt.to(d2l_model.device).eval().requires_grad_(False)
     else:
         if exp_sha and _file_sha256(p) != exp_sha:
             raise ValueError(f'base_checkpoint_sha256 不符：期望 {exp_sha}')
@@ -1038,7 +1455,7 @@ def load_d2l_compiler(ckpt_path_or_dir, base_dir, d2l_repo_dir=None, *,
         d2l_model.requires_grad_(False)
     return D2LCompiler(d2l_model, tokenizer, mode=mode, addon_spec=addon_spec, addon=addon,
                        target_modules=target_modules, base_name=BASE_MODEL_NAME, tap_layers=tap_layers, pins=manifest_pins,
-                       epistemic_basis=epistemic_basis)
+                       epistemic_basis=epistemic_basis, merge_mode=merge_mode, base_coadapt=base_coadapt)
 
 
 def _norm_probe_str(text):
@@ -1062,7 +1479,7 @@ _PROBE_CITE_CLEAN_RE = re.compile(
     r'|[（(][一二三四五六七八九十\d]+[）)]'
 )
 _PROBE_QUANT_RE = re.compile(
-    r'(?<![A-Za-z0-9_.-])(-?\d+(?:,\d{3})*(?:\.\d+)?)(?!-\d)\s*'
+    r'(?<![A-Za-z0-9_.-])(-?\d+(?:,\d{3})*(?:\.\d+)?)(?!\d|\.\d|-\d)\s*'
     r'(°\s*[CFcf]|[%％]|(?:(?i:inches|inch|feet|foot|ft|yards?|yd|miles?|bc|ad|ce|bce|'
     r'kpa|mpa|pa|bar|minutes?|mins?|min|seconds?|secs?|sec|ms|hours?|hrs?|hr|'
     r'days?|months?|years?|weeks?|volts?|mm|cm|km|um|µm|μm|rpm|khz|mhz|hz|kw|mw|kv|mv|ma|kg|mg|ml|ohm)|'

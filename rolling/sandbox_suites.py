@@ -129,7 +129,7 @@ def _directive(factory, project, key, claim, domain, *, root_type='充分条件'
     return dict(exit_code=0, stdout=claim, stderr='', verified=True, assertion=claim, conflict_key=key,
                 population=project,
                 R=dict(type=root_type, forward=forward, backward=backward, cause=domain, conclusion=claim),
-                scopes=[dict(type='使用工厂', value=factory, w=0.8), dict(type='服务', value=project, w=0.8),
+                scopes=[dict(type='使用企业', value=factory, w=0.8), dict(type='服务', value=project, w=0.8),
                         dict(type='操作', value=domain, w=0.6)],
                 context=dict(credibility='可信', why_said='Signed sandbox work instruction', situation=project))
 

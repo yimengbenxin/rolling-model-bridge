@@ -16,6 +16,68 @@ from .ec_gate import stripped_targets, parse_gate_action
 from .sandbox_suites import assert_no_dim2_leakage
 
 EDGE_ROLES = ('IF', 'ONLY_IF', 'PROHIBIT', 'SEQUENCE')
+COPY_SOURCE_KINDS = ('MemoryLeaf', 'UserSpan', 'NotebookSpan', 'ToolValue')
+
+
+def _valid_span(span: Any) -> bool:
+    return (isinstance(span, (tuple, list)) and len(span) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in span)
+            and 0 <= span[0] <= span[1])
+
+
+@dataclass(frozen=True)
+class CopySourceRef:
+    kind: Literal['MemoryLeaf', 'UserSpan', 'NotebookSpan', 'ToolValue']
+    snapshot_id: str | None = None
+    atom_id: str | None = None
+    version: str | int | None = None
+    leaf_idx: int | None = None
+    msg_id: str | None = None
+    char_span: tuple[int, int] | None = None
+    watermark: str | int | None = None
+    linked_atoms: tuple[str, ...] = ()
+    call_id: str | None = None
+    receipt_id: str | None = None
+    typed_field: str | None = None
+    query_spec: Mapping[str, Any] | str | None = None
+
+    def __post_init__(self):
+        if self.kind not in COPY_SOURCE_KINDS:
+            raise ValueError(f'Unknown CopySourceRef kind: {self.kind!r}')
+        if self.kind == 'MemoryLeaf':
+            if (not self.snapshot_id or not self.atom_id
+                    or self.version in (None, '') or isinstance(self.version, bool)
+                    or isinstance(self.leaf_idx, bool) or not isinstance(self.leaf_idx, int) or self.leaf_idx < 0):
+                raise ValueError('MemoryLeaf requires snapshot_id, atom_id, version, and non-negative leaf_idx')
+        elif self.kind == 'UserSpan':
+            if not self.msg_id or not _valid_span(self.char_span):
+                raise ValueError('UserSpan requires msg_id and valid char_span')
+        elif self.kind == 'NotebookSpan':
+            if (self.watermark in (None, '') or isinstance(self.watermark, bool)
+                    or not self.msg_id or not _valid_span(self.char_span)):
+                raise ValueError('NotebookSpan requires watermark, msg_id, and valid char_span')
+        elif self.kind == 'ToolValue':
+            if (not self.call_id or not self.receipt_id or not self.typed_field
+                    or self.query_spec is None or self.query_spec == ''):
+                raise ValueError('ToolValue requires call_id, receipt_id, typed_field, and query_spec')
+
+
+@dataclass(frozen=True)
+class CopyAuthorization:
+    request_id: str
+    snapshot_id: str
+    answer_item: str
+    purpose: str
+    output_field: str
+    source_ref: CopySourceRef
+
+    def __post_init__(self):
+        if not isinstance(self.source_ref, CopySourceRef):
+            raise TypeError('source_ref must be a CopySourceRef')
+        if not (self.request_id and self.answer_item and self.purpose and self.output_field):
+            raise ValueError('CopyAuthorization requires request_id, answer_item, purpose, and output_field')
+        if self.source_ref.kind == 'MemoryLeaf' and not self.snapshot_id:
+            raise ValueError('MemoryLeaf CopyAuthorization requires snapshot_id')
 
 if TYPE_CHECKING:
     from .provider_calibrator import ProviderCalibrationArtifact
@@ -23,13 +85,14 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class RouteSpec:
-    kind: Literal['A-W18', 'A0', 'B', 'D']
+    kind: Literal['A-W18', 'A0', 'B', 'D', 'H', 'D2L-Native']
     rank_shared: int = 128
     residual_budget: float = 0.10
     uass_cap: float = 1.0
+    hyper_artifact: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
-        if self.kind not in ('A-W18', 'A0', 'B', 'D') or not 0 <= self.residual_budget <= 0.10:
+        if self.kind not in ('A-W18', 'A0', 'B', 'D', 'H', 'D2L-Native') or not 0 <= self.residual_budget <= 0.10:
             raise ValueError('Unknown route or residual budget outside [0, 0.10]')
         if self.rank_shared < 1 or not isfinite(self.uass_cap) or self.uass_cap <= 0:
             raise ValueError('Rank and spectral cap must be positive')
@@ -43,6 +106,7 @@ class CompiledUnitValue:
     private_bytes: int
     lexical_replacement: bool = False
     decode: Callable[[Sequence[int]], str] | None = None
+    hyper_slot: Any = None
 
 
 @dataclass(frozen=True)
@@ -208,6 +272,33 @@ def compile_unit(unit_meta: dict, geometry: ModelGeometry, w18_compiler: Any | N
                  tokenizer: Any | None = None) -> CompiledUnitValue:
     spec = spec or RouteSpec('D')
     unit_id = unit_meta['unit_id']
+    if spec.kind == 'H':
+        from .context_stream import _session_key
+        from .hyper_bridge import SlotMeta, encode_slot
+        if spec.hyper_artifact is None:
+            raise ValueError('H requires hyper_artifact')
+        target = unit_meta.get('target_module', spec.hyper_artifact.net.hook_module)
+        spec.hyper_artifact.net.validate_hook_target(target)
+        if target.rsplit('.', 1)[-1] != spec.hyper_artifact.net.hook_module.rsplit('.', 1)[-1]:
+            raise ValueError('Target module differs from hyper_artifact')
+        raw_tf = str(unit_meta.get('t_fact') or '').strip()
+        skey = (_session_key(raw_tf)
+                if unit_meta.get('calendar_ts_known') is not False and raw_tf and raw_tf != '不可知'
+                else '')
+        if not skey:
+            skey = str(unit_meta.get('source_msg_id') or unit_meta.get('unit_id') or '')
+        meta = SlotMeta(unit_id, 'kb_omega', unit_meta.get('source_msg_id', ''),
+                        unit_meta.get('start_turn_id', 0), unit_meta.get('end_turn_id', 0),
+                        tuple(unit_meta.get('char_span', (0, 0))), unit_meta.get('seq_order', 0),
+                        unit_meta.get('t_fact', ''), unit_meta.get('valid_to', ''), unit_meta.get('t_ingest', ''),
+                        unit_meta.get('subject_id', ''), unit_meta.get('conflict_slot', ''),
+                        unit_meta.get('canonical_value', ''),
+                        unit_meta.get('clean_rendered_text') or unit_meta.get('claim_text', ''),
+                        unit_meta.get('max_scope_weight', 1.), unit_meta.get('confidence', 1.),
+                        unit_meta.get('condition_type', '都不是'), unit_meta.get('event_kind', 'establish'),
+                        unit_meta.get('proposition_root_key', ''), session_key=skey)
+        slot = encode_slot(shared_basis['encode_taps'](unit_meta), meta, spec.hyper_artifact)
+        return CompiledUnitValue(unit_id, 'H', {}, slot.private_bytes, hyper_slot=slot)
     if 'target_module' in unit_meta:
         QwenRollingAdapter.validate_hook_target(unit_meta['target_module'])
     claim = unit_meta.get('claim_text', '')
@@ -222,9 +313,11 @@ def compile_unit(unit_meta: dict, geometry: ModelGeometry, w18_compiler: Any | N
     zones = shared_basis['zone2_layers']
     payload = {}
     replacement = False
-    if spec.kind == 'A-W18' or (spec.kind == 'A0' and w18_compiler is not None):
-        allowed = zones if spec.kind == 'A-W18' else (max(zones),)
+    if spec.kind in ('A-W18', 'D2L-Native') or (spec.kind == 'A0' and w18_compiler is not None):
+        if spec.kind == 'D2L-Native' and w18_compiler is None:
+            raise ValueError('D2L-Native requires w18_compiler')
         factors, bias = _factors(unit_meta, w18_compiler)
+        allowed = factors.keys() | bias.keys() if spec.kind == 'D2L-Native' else zones if spec.kind == 'A-W18' else (max(zones),)
         for bank, prefix in ((factors, ''), (bias, 'bias_')):
             for idx, (a, b) in bank.items():
                 if idx in allowed:
@@ -328,7 +421,10 @@ def compute_layer_delta_step(layer_idx: int, x_in: Tensor, active_gains: Mapping
                              h_pre_lex: Tensor | None = None, active_queue: tuple[str, ...] = (),
                              locked_uid: str | None = None, k_pre_lex: Mapping[str, Tensor] | None = None,
                              gate_params: Any | None = None, suppress_lexical: bool = False,
-                             suppress_all: bool = False, hedged_uids: Sequence[str] = ()
+                             suppress_all: bool = False, hedged_uids: Sequence[str] = (),
+                             enable_semantic: bool = True, enable_copy: bool = True,
+                             copy_authorized: CopyAuthorization | bool | None = None,
+                             bank_view=None, user_token_hiddens=None
                              ) -> tuple[Tensor, PrefixCursorState, str | None]:
     spec = spec or RouteSpec('D')
     if shared_basis is None:
@@ -337,13 +433,22 @@ def compute_layer_delta_step(layer_idx: int, x_in: Tensor, active_gains: Mapping
     delta = x_in.new_zeros((*x_in.shape[:-1], geometry.hidden_size))
     if suppress_all:
         return delta, cursor_state, locked_uid
+    if spec.kind == 'H':
+        from .hyper_bridge import route_and_act
+        if spec.hyper_artifact is None:
+            raise ValueError('H requires hyper_artifact')
+        if layer_idx in spec.hyper_artifact.net.hook_layers:
+            delta = route_and_act(h_pre_lex, x_in, bank_view, 'current_norm', spec.hyper_artifact,
+                                  layer_idx=layer_idx, user_token_hiddens=user_token_hiddens,
+                                  action_enabled=False)[0]
+        return delta, cursor_state, locked_uid
     legacy = not active_queue and locked_uid is None and gate_params is None and h_pre_lex is None
     if last_token_id is not None and spec.kind == 'D':
         units = compiled_units if legacy else {locked_uid: compiled_units[locked_uid]} if locked_uid else {}
         cursor_state = cursor_state.advance(last_token_id, units, after_whitespace=after_whitespace)
-    if layer_idx not in shared_basis['zone2_layers'] or not active_gains:
+    if (spec.kind != 'D2L-Native' and layer_idx not in shared_basis['zone2_layers']) or not active_gains:
         return delta, cursor_state, locked_uid
-    if spec.kind in ('A-W18', 'A0'):
+    if spec.kind in ('A-W18', 'A0', 'D2L-Native'):
         key = f'layers.{layer_idx}.mlp.down_proj'
         factors = []
         for uid, gain in active_gains.items():
@@ -354,7 +459,8 @@ def compute_layer_delta_step(layer_idx: int, x_in: Tensor, active_gains: Mapping
                     if f'bias_a:{layer_idx}' in payload else None)
             if low_rank or bias:
                 factors.append((low_rank, bias))
-        merged, bias = merge_unit_deltas(factors, mode='uass', gamma_spec=spec.uass_cap)
+        merged, bias = merge_unit_deltas(factors, mode='sum' if spec.kind == 'D2L-Native' else 'uass',
+                                         gamma_spec=spec.uass_cap)
         if key in merged:
             a, b = merged[key]
             delta = F.linear(F.linear(x_in, a.to(x_in)), b.T.to(x_in))
@@ -375,39 +481,6 @@ def compute_layer_delta_step(layer_idx: int, x_in: Tensor, active_gains: Mapping
         locked_uid = None
     current = locked_uid or (active_queue[0] if active_queue else None)
     index = shared_basis['layer_positions'][layer_idx]
-    semantic = [uid for uid in active_gains if (uid not in lexical or uid in hedged)
-                and 'edge_coefficients' not in compiled_units[uid].payload]
-    if not final_lex and current in lexical and current not in semantic and current not in cursor_state.released:
-        chain_len = len(_chain(compiled_units[current].payload, cursor_state.variants.get(current, 'bare')))
-        if cursor_state.positions.get(current, 0) < chain_len:
-            semantic.append(current)
-    a, b = shared_basis['a'][index], shared_basis['b'][index]
-    if semantic:
-        rows = torch.stack([compiled_units[uid].payload['c_concept' if uid in lexical else 'c'] for uid in semantic])
-        gains = rows.new_tensor([active_gains[uid] for uid in semantic])
-        if 'vocab_basis' in shared_basis:
-            residual = semantic_residual(last, rows, a, b, shared_basis['vocab_basis'], spec.uass_cap, gains=gains)
-        else:
-            c = gains @ rows
-            c = c * (spec.uass_cap / c.norm().clamp_min(1e-12)).clamp(max=1.)
-            residual = F.linear(F.linear(last, a.to(last)) * c.to(last), b.T.to(last))
-        delta[..., -1:, :] += residual.to(delta)
-    if hedged and gate_params is not None and gate_params.d_hedge is not None:
-        gain = sum(active_gains[uid] for uid in hedged if uid in active_gains)
-        delta[..., -1:, :] += (gain * rms * gate_params.d_hedge[index]).to(delta)
-    for uid, gain in active_gains.items():
-        payload = compiled_units[uid].payload
-        if 'edge_roles' not in payload:
-            continue
-        role_bases = shared_basis['q_role_bases']
-        for role_index, row in zip(payload['edge_roles'].tolist(), payload['edge_coefficients'], strict=True):
-            role = EDGE_ROLES[role_index]
-            q = role_bases[role]
-            offset = sum(len(role_bases[name]) for name in EDGE_ROLES[:role_index])
-            a_role = (a[role_index::len(EDGE_ROLES)][:len(q)] if 'lex_alpha' in shared_basis
-                      else a[offset:offset + len(q)])
-            projected = semantic_residual(last, row[:len(q)], a_role, None, q, spec.uass_cap)
-            delta[..., -1:, :] += (gain * projected).to(delta)
     calibrated = 'lex_alpha' in shared_basis
     def _has_step(uid):
         pos = cursor_state.positions.get(uid, 0)
@@ -416,17 +489,82 @@ def compute_layer_delta_step(layer_idx: int, x_in: Tensor, active_gains: Mapping
                                and 'boundary_token_id' in compiled_units[uid].payload
                                and uid not in cursor_state.wrapped)
 
+    if copy_authorized is not None and not isinstance(copy_authorized, (bool, CopyAuthorization)):
+        raise TypeError('copy_authorized must be CopyAuthorization, bool, or None')
+    copy_active = enable_copy and copy_authorized is not False
     candidates = [uid for uid in (lexical if legacy else active_queue)
                   if uid in lexical and uid not in hedged and uid not in cursor_state.released and _has_step(uid)]
-    if (not final_lex and candidates and locked_uid is None and not cursor_state.positions
-            and not cursor_state.released and gate_params is not None and gate_params.alpha_know > 0):
-        delta[..., -1:, :] += (rms * gate_params.alpha_know * gate_params.d_know[index]).to(delta)
-    for uid in active_gains if legacy else semantic:
-        payload = compiled_units[uid].payload
-        if 'private_a' in payload and uid not in hedged and (uid not in lexical or legacy and final_lex):
-            delta[..., -1:, :] += (last @ payload['private_a'].to(last)).unsqueeze(-1) * payload['private_b'].to(last) * active_gains[uid]
+    if enable_semantic:
+        semantic = [
+            uid for uid in active_gains
+            if ((not copy_active and not final_lex) or uid not in lexical or uid in hedged)
+            and 'edge_coefficients' not in compiled_units[uid].payload
+        ]
+        if (copy_active and not final_lex and current in lexical and current not in semantic
+                and current not in cursor_state.released):
+            chain_len = len(_chain(compiled_units[current].payload, cursor_state.variants.get(current, 'bare')))
+            if cursor_state.positions.get(current, 0) < chain_len:
+                semantic.append(current)
+        a, b = shared_basis['a'][index], shared_basis['b'][index]
+        if semantic:
+            rows = torch.stack([
+                compiled_units[uid].payload['c_concept' if (copy_active and uid in lexical) else 'c']
+                for uid in semantic
+            ])
+            gains = rows.new_tensor([active_gains[uid] for uid in semantic])
+            if 'vocab_basis' in shared_basis:
+                residual = semantic_residual(last, rows, a, b, shared_basis['vocab_basis'], spec.uass_cap, gains=gains)
+            else:
+                c = gains @ rows
+                c = c * (spec.uass_cap / c.norm().clamp_min(1e-12)).clamp(max=1.)
+                residual = F.linear(F.linear(last, a.to(last)) * c.to(last), b.T.to(last))
+            delta[..., -1:, :] += residual.to(delta)
+        if hedged and gate_params is not None and gate_params.d_hedge is not None:
+            gain = sum(active_gains[uid] for uid in hedged if uid in active_gains)
+            delta[..., -1:, :] += (gain * rms * gate_params.d_hedge[index]).to(delta)
+        for uid, gain in active_gains.items():
+            payload = compiled_units[uid].payload
+            if 'edge_roles' not in payload:
+                continue
+            role_bases = shared_basis['q_role_bases']
+            for role_index, row in zip(payload['edge_roles'].tolist(), payload['edge_coefficients'], strict=True):
+                role = EDGE_ROLES[role_index]
+                q = role_bases[role]
+                offset = sum(len(role_bases[name]) for name in EDGE_ROLES[:role_index])
+                a_role = (a[role_index::len(EDGE_ROLES)][:len(q)] if 'lex_alpha' in shared_basis
+                          else a[offset:offset + len(q)])
+                projected = semantic_residual(last, row[:len(q)], a_role, None, q, spec.uass_cap)
+                delta[..., -1:, :] += (gain * projected).to(delta)
+        if (not final_lex and candidates and locked_uid is None and not cursor_state.positions
+                and not cursor_state.released and gate_params is not None and gate_params.alpha_know > 0):
+            delta[..., -1:, :] += (rms * gate_params.alpha_know * gate_params.d_know[index]).to(delta)
+        for uid in active_gains if legacy else semantic:
+            payload = compiled_units[uid].payload
+            if 'private_a' in payload and uid not in hedged and (not copy_active or uid not in lexical or legacy and final_lex):
+                delta[..., -1:, :] += (last @ payload['private_a'].to(last)).unsqueeze(-1) * payload['private_b'].to(last) * active_gains[uid]
+        sub = delta[..., -1:, :].float()
+        sub_norm = sub.norm(dim=-1, keepdim=True)
+        max_norm = (sub.shape[-1] ** 0.5) * spec.uass_cap * rms.float() * max(1.0, float(geometry.down_proj_rms.get(layer_idx, 1.0)))
+        if (sub_norm > max_norm).any():
+            delta[..., -1:, :] = (sub * (max_norm / sub_norm.clamp_min(1e-12)).clamp(max=1.0)).to(delta)
+    if not copy_active:
+        return delta, cursor_state, locked_uid
     selected = locked_uid or next((uid for uid in candidates if cursor_state.positions.get(uid, 0) and not legacy), None)
-    if final_lex and not selected and candidates and h_pre_lex is not None and gate_params is not None:
+    auth_atom = (
+        copy_authorized.source_ref.atom_id
+        if isinstance(copy_authorized, CopyAuthorization) and copy_authorized.source_ref.kind == 'MemoryLeaf'
+        else None
+    )
+    if final_lex and not selected and auth_atom is not None:
+        if auth_atom in candidates:
+            if h_pre_lex is not None and gate_params is not None:
+                h_norm = F.normalize(h_pre_lex.float() * geometry.rms_weight.float(), dim=-1)
+                open_prob = float(torch.sigmoid(h_norm @ gate_params.w_open.to(h_norm) + gate_params.b_open.to(h_norm)))
+                if open_prob >= 0.5:
+                    selected = auth_atom
+            else:
+                selected = auth_atom
+    elif final_lex and not selected and candidates and h_pre_lex is not None and gate_params is not None:
         h_norm = F.normalize(h_pre_lex.float() * geometry.rms_weight.float(), dim=-1)
         open_prob = float(torch.sigmoid(h_norm @ gate_params.w_open.to(h_norm) + gate_params.b_open.to(h_norm)))
         if open_prob >= 0.5:
@@ -483,6 +621,11 @@ def compute_byte_ledger(spec: RouteSpec, shared_basis: dict, compiled_units: Map
                         n_slots: int | None = None) -> ByteLedger:
     """Count tensor payloads and packed request bits, excluding frozen base weights."""
     count = len(compiled_units) if n_slots is None else n_slots
+    if spec.kind == 'H':
+        if spec.hyper_artifact is None:
+            raise ValueError('H requires hyper_artifact')
+        return ByteLedger(sum(t.nbytes for t in spec.hyper_artifact.net.state_dict().values()),
+                          sum(unit.private_bytes for unit in compiled_units.values()), 0)
     _check_budget(spec, compiled_units, count)
     provider = ('a', 'b', 'inverse_rms') if spec.kind == 'D' else ('a', 'b') if spec.kind in ('B', 'A0') else ()
     shared = sum(shared_basis[name].numel() * shared_basis[name].element_size() for name in provider)

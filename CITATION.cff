@@ -1,10 +1,10 @@
 cff-version: 1.2.0
 message: "If you use Rolling Parametric Memory Bridge (Model Bridge) in your research, please cite it using the metadata below."
-title: "Rolling Parametric Memory Bridge (Model Bridge): Non-Commutative Conformal Weight Modulation for Million-Token Enterprise Structured Knowledge Bases on Frozen Backbones"
-version: "2.1.0"
-date-released: "2026-12-06"
-doi: "10.5281/zenodo.24871789"
-url: "https://doi.org/10.5281/zenodo.24871789"
+title: "Rolling Parametric Memory Bridge (Model Bridge): A Unified Dual-Module Zero-Retraining Parametric Architecture for Enterprise Structured Knowledge Bases and Long-Horizon Conversational Context Streams"
+version: "3.0.0"
+date-released: "2026-12-10"
+doi: "10.5281/zenodo.24957439"
+url: "https://doi.org/10.5281/zenodo.24957439"
 repository-code: "https://github.com/yimengbenxin/rolling-model-bridge"
 license: Apache-2.0
 authors:
@@ -17,8 +17,7 @@ keywords:
   - "Model Bridge"
   - "Rolling Parametric Memory Bridge"
   - "Enterprise Structured Knowledge Bases"
-  - "Large Language Models"
-  - "Parametric Memory"
-  - "Training-Free Weight Modulation"
+  - "Conversational Hypernetworks"
+  - "Parametric Hit Rate"
+  - "Counterfactual Token Attribution"
   - "Split Conformal Calibration"
-  - "Non-Commutative Role Subspaces"

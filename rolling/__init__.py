@@ -63,11 +63,61 @@ class ModelGeometry(NamedTuple):
                 w = decoder.norm(ones).reshape(-1).detach()
         else:
             w = (1.0 + w.float()).to(w.dtype) if model_type.startswith('qwen3_5') else w
-        first, *lex = (getattr(decoder.layers[i].mlp.down_proj, 'base_layer', decoder.layers[i].mlp.down_proj)
-                       for i in (0, *lex_layers))
+        all_layers = tuple(dict.fromkeys((*range(len(decoder.layers)), *lex_layers)))
+        projs = {i: getattr(decoder.layers[i].mlp.down_proj, 'base_layer', decoder.layers[i].mlp.down_proj)
+                 for i in all_layers}
         rms = {i: torch.linalg.vector_norm(p.weight.detach(), dtype=torch.float32) / embed.shape[1] ** 0.5
-               for i, p in zip(lex_layers, lex)}
-        return cls(embed.shape[1], first.in_features, head.shape[0], w, head, embed, rms)
+               for i, p in projs.items()}
+        return cls(embed.shape[1], projs[0].in_features, head.shape[0], w, head, embed, rms)
+
+    def make_equivariant_extractor(self, model, tokenizer, top_hook_layer: int, *, max_len: int = 512):
+        from slot.d2l_run import build_lexical_token_basis
+
+        decoder, _, _ = self.inspect_model(model)
+        if not 0 <= int(top_hook_layer) < len(decoder.layers) or int(max_len) < 1:
+            raise ValueError('Invalid top_hook_layer or max_len')
+        target_mod = getattr(decoder.layers[int(top_hook_layer)].mlp.down_proj, 'base_layer',
+                             decoder.layers[int(top_hook_layer)].mlp.down_proj)
+        inv_rms = self.inverse_rms.detach().float()
+        unembed = self.unembed_weight.detach()
+        dev = self.embed_weight.device
+        nospace_cache: dict[int, int | None] = {}
+
+        class _Captured(Exception):
+            pass
+
+        def extractor(text: str, expected_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+            assert_no_dim2_leakage(text)
+            exp_n = int(expected_len)
+            if exp_n < 1:
+                raise ValueError('expected_len must be positive')
+            ids = list(tokenizer.encode(text, add_special_tokens=False))[:int(max_len)] or [0]
+            box: list[torch.Tensor] = []
+
+            def _pre(_mod, args):
+                box.append(args[0][0].detach().float().cpu())
+                raise _Captured
+
+            with torch.no_grad():
+                handle = target_mod.register_forward_pre_hook(_pre)
+                try:
+                    model(input_ids=torch.tensor([ids], device=dev, dtype=torch.long), use_cache=False)
+                except _Captured:
+                    pass
+                finally:
+                    handle.remove()
+                e_tok = build_lexical_token_basis(unembed, inv_rms, tokenizer, ids, nospace_cache=nospace_cache).cpu()
+                dp_top = (box[0].clone() if box
+                          else torch.zeros((len(ids), target_mod.in_features), dtype=torch.float32))
+
+            def _align(t: torch.Tensor) -> torch.Tensor:
+                if t.shape[0] >= exp_n:
+                    return t[:exp_n].contiguous()
+                return torch.nn.functional.pad(t, (0, 0, 0, exp_n - t.shape[0])).contiguous()
+
+            return _align(e_tok), _align(dp_top)
+
+        return extractor
 
 
 from .base_adapter import QwenRollingAdapter

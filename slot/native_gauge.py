@@ -2385,7 +2385,7 @@ def run_stage(root, stage):
     from datetime import datetime
     from zoneinfo import ZoneInfo
     import torch
-    import fb0.structure
+    import v5.eco_api
     from slot.field_reader import FieldReader, install_native_memory, native_prefill
     from slot.native_memory import compile, library_digest
     from slot.probe import write_json
@@ -2597,8 +2597,8 @@ def _param_stage(root, stage):
 
     groups = [('dev', 'development', 'correct')] + [('paired', case, side) for case in CASES for side in ('A', 'B')]
     tokenizer, base = load_base()
-    # PC1 守护线 31 GiB 按整卡读数（含 Windows 自身 1–2 GB）；WSL 上显存不足会换页而不报错，缓存分配器就不归还碎片。
-    # 封顶 27 GiB（实际峰值约 23 GiB）：到顶时分配器先归还缓存再申请（PC1 三次越线、第三次换页卡死在 dxg 调用里）。
+    # 32GB-Host 守护线 31 GiB 按整卡读数（含 Windows 自身 1–2 GB）；WSL 上显存不足会换页而不报错，缓存分配器就不归还碎片。
+    # 封顶 27 GiB（实际峰值约 23 GiB）：到顶时分配器先归还缓存再申请（32GB-Host 三次越线、第三次换页卡死在 dxg 调用里）。
     import torch
     torch.cuda.set_per_process_memory_fraction(27 * 2**30 / torch.cuda.get_device_properties(base.device).total_memory, base.device)
     if stage == 'param-compile':
@@ -3283,7 +3283,7 @@ def judge_client(root, grader):
 def split_rubric(root, grader):
     """只用冻结题目、必答项和错误项生成拆分要点，核对原文后保存。"""
     from unicodedata import category
-    from fb0.structure import dispatch
+    from v5.eco_api import dispatch
     from slot.probe import write_json
 
     root = Path(root)
@@ -3326,8 +3326,8 @@ def split_rubric(root, grader):
 def blind_grade(root, grader, *, split=False, phase=None):
     """用现有 API 判分器及缓存回收答卷和逐点校准结果；flash 为 opendesign go 上的普通 DeepSeek V4.1 Flash。"""
     import random
-    from accept.grading import grade_strict, strict_request
-    from fb0.structure import dispatch
+    from v5.eco_api import grade_strict, strict_request
+    from v5.eco_api import dispatch
     from slot.probe import write_json
 
     root = Path(root)

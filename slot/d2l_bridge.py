@@ -173,7 +173,7 @@ def _check_checkpoint(ckpt, allow_pending=False):
 
 
 def pack(root):
-    """获准数据根 → 只含题面和库文本的固定题面包（Rolling Parametric Memory Bridge v2.0）。"""
+    """获准数据根 → 只含题面和库文本的固定题面包（RPMB-Spec）。"""
     root = Path(root)
     try:
         contents, digests = input_data(root)
@@ -602,7 +602,7 @@ def _validate_rows_and_group(answers_paths, expected, *, by_dataset=False):
 
 
 def import_answers(root, answers_path, run_path):
-    """完整答卷和运行记录 → 按案例归档及摘要清单；不完整时不写入（Rolling Parametric Memory Bridge v2.0）。"""
+    """完整答卷和运行记录 → 按案例归档及摘要清单；不完整时不写入（RPMB-Spec）。"""
     root = Path(root)
     archive = root / 'runs/d2l-4b'
     pack_path = archive / 'pack.json'
@@ -1313,6 +1313,7 @@ def compile_assertion_bank(compiler, library, t_ref=None):
         dedup_map=dedup_map,
         compile_seconds=perf_counter() - started,
         provenance_group_deltas=MappingProxyType(prov_deltas),
+        merge_mode=str(getattr(compiler, 'merge_mode', None) or 'sum'),
     )
 
 
@@ -1599,7 +1600,7 @@ def score_e33_protocol_audit(audit_items=None, seed=20261136):
 
 def pack_batch36(root, session, *, checkpoints=None, router_path=None, worlds_dir=None,
                  include_references=False, extra_arms=None, include_oracle=False):
-    """获准数据根和会话名（S1..S4 / 1..4） → Rolling Parametric Memory Bridge v2.0 题面包；写出前递归禁止评分字段。"""
+    """获准数据根和会话名（S1..S4 / 1..4） → RPMB-Spec 题面包；写出前递归禁止评分字段。"""
     root = Path(root)
     session = normalize_batch36_session(session)
     try:
@@ -1706,7 +1707,7 @@ def pack_batch36(root, session, *, checkpoints=None, router_path=None, worlds_di
 
 def pack_batch40(root, session, *, checkpoints=None, router_path=None, worlds_dir=None,
                  include_references=False, include_oracle=False):
-    """获准数据根和会话名（S1..S2 / 1..2） → Rolling Parametric Memory Bridge v2.0 题面包；写出前递归禁止评分字段。"""
+    """获准数据根和会话名（S1..S2 / 1..2） → RPMB-Spec 题面包；写出前递归禁止评分字段。"""
     root = Path(root)
     session = normalize_batch40_session(session)
     try:
@@ -1851,7 +1852,7 @@ def _validate_routes_files_v36(routes_list, expected_routes):
 
 
 def import_batch36(root, session, answers, runs, routes=None, references=None, *, probes=None, extra_metrics=None):
-    """Rolling Parametric Memory Bridge v2.0 答卷、运行记录、多臂训练记录、四态路由记录与三参考 → 校验完整合同后归档至 runs/batch36/<session>/。"""
+    """RPMB-Spec 答卷、运行记录、多臂训练记录、四态路由记录与三参考 → 校验完整合同后归档至 runs/batch36/<session>/。"""
     root = Path(root)
     session = normalize_batch36_session(session)
     answers_list = _as_paths(answers) if answers else []

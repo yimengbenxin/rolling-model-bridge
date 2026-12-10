@@ -30,8 +30,14 @@ from . import (BaseAdapterConfig, ConformalThreshold, ECGate, FixedHeader, GateC
                step_update, verify_turn_action)
 from .agent_arena import (ARMS, BRIDGE_ARMS, ArenaRunConfig, RollingArena, audit_history_injection,
                           grade_arena, main, merge_shards, probe_physics, summarize_arena)
-from .state_engine import parse_canonical_action
+from .state_engine import (RollingBridgeState, advance_contiguous_watermark, build_dual_track_view,
+                           parse_canonical_action, step_update_batch)
 from .value_routes import lexical_direction
+from .hyper_bridge import (DualTrackBankView, HyperBridgeNet, ProviderHyperArtifact, SlotMeta, SlotRecord,
+                           dequantize_layer_factors, encode_slot, entmax15, fenchel_young_entmax15_loss,
+                           fenchel_young_sparsemax_loss, load_hyper_artifact, prepare_active_slots, route_and_act,
+                           save_hyper_artifact, sparsemax, thin_qr_cap_operator)
+from .context_stream import ContextSlotPool, ingest_context_turns
 
 
 def _move_to_trash(path):
@@ -97,6 +103,24 @@ class TinyQwen(nn.Module):
         return SimpleNamespace(logits=self.lm_head(self.model.norm(x)), hidden_states=tuple(states),
                                past_key_values=(*past_key_values, input_ids) if past_key_values else (input_ids,))
 
+    def generate(self, input_ids, attention_mask=None, max_new_tokens=8, pad_token_id=0, **kwargs):
+        eos = self.generation_config.eos_token_id
+        stops = set(eos if isinstance(eos, (tuple, list)) else [eos])
+        rows = []
+        for idx in range(input_ids.shape[0]):
+            seq = input_ids[idx][attention_mask[idx].bool()] if attention_mask is not None else input_ids[idx]
+            gen, ended = [], False
+            for _ in range(max_new_tokens):
+                if ended:
+                    gen.append(pad_token_id)
+                    continue
+                cur = torch.cat((seq, seq.new_tensor(gen))) if gen else seq
+                tok = int(self.forward(cur.unsqueeze(0), use_cache=False).logits[0, -1].argmax())
+                gen.append(tok)
+                ended = tok in stops
+            rows.append(torch.cat((input_ids[idx], input_ids.new_tensor(gen))))
+        return torch.stack(rows)
+
 
 def setUpModule():
     global _old_threads
@@ -106,6 +130,665 @@ def setUpModule():
 
 def tearDownModule():
     torch.set_num_threads(_old_threads)
+
+
+class HyperBridgeContract(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(96)
+        self.net = HyperBridgeNet(64, 128, tap_layers=(0, 3), hook_layers=(18, 35),
+                                  rank_shared=8, rank_slot=2, key_dim=8, d_model=16, read_heads=3)
+        self.artifact = ProviderHyperArtifact(self.net)
+        with torch.no_grad():
+            for parameter in self.net.parameters():
+                parameter.zero_()
+            self.net.query_proj.weight[:8, :8] = torch.eye(8)
+            self.net.read_input.weight[0, 8] = 1
+            self.net.read_head.weight[:, 0] = 1
+            self.net.override_head.bias.copy_(torch.tensor([10., -10.]))
+            self.net.action_head.bias[0] = 10
+        self.h = torch.ones(64)
+        self.x = torch.ones(1, 1, 128)
+
+    def slot(self, uid, *, state=10., **meta):
+        info = dict(track='kb_omega', source_msg_id=uid, start_turn_id=0, end_turn_id=0)
+        info.update(meta)
+        vec = torch.zeros(64)
+        vec[0] = state
+        return SlotRecord(SlotMeta(uid, **info), torch.ones(4, 8), vec,
+                          torch.ones(2, 8, 2, dtype=torch.int8), torch.ones(2, 8, 2, dtype=torch.int8),
+                          torch.tensor(0.01), torch.tensor(0.01), torch.ones(2, 2))
+
+    def state(self, slots, revises=None, ctx_pool=None):
+        metas = [dict(unit_id=s.meta.slot_id, conflict_key=('service', 'port'), current='现行',
+                      t_fact=s.meta.t_valid_from or '2026-12-06', t_ingest=s.meta.t_known or '2026-12-06',
+                      valid_to=s.meta.t_valid_to, max_scope_weight=1., event_kind=s.meta.event_kind,
+                      epistemic_state='confirmed', seq_order=s.meta.seq_order,
+                      revises_ids=(revises or {}).get(s.meta.slot_id, ())) for s in slots]
+        return RollingBridgeState('test', {}, tuple(metas), None,
+            {'H': {s.meta.slot_id: SimpleNamespace(unit_id=s.meta.slot_id, hyper_slot=s) for s in slots}},
+            None, (), (), 0., 0,
+            omega_watermark_seq=max(s.meta.seq_order for s in slots), ctx_pool=ctx_pool)
+
+    def test_simplex_fenchel_young_losses_correct_saturated_errors(self):
+        for mapping, loss in ((sparsemax, fenchel_young_sparsemax_loss), (entmax15, fenchel_young_entmax15_loss)):
+            z = torch.tensor([[10., -10.], [0.2, -0.1]], requires_grad=True)
+            y = torch.tensor([[0., 1.], [0.25, 0.75]])
+            p = mapping(z)
+            loss(z, y).sum().backward()
+            torch.testing.assert_close(z.grad, p.detach() - y, rtol=0, atol=0)
+            torch.testing.assert_close(z.grad[0], torch.tensor([1., -1.]), rtol=0, atol=0)
+            torch.testing.assert_close(mapping(z.T, dim=0).sum(0), torch.ones(2))
+            torch.testing.assert_close(loss(z.detach() + 100, y), loss(z.detach(), y), atol=1e-5, rtol=1e-5)
+        z = torch.tensor([2., 0.], requires_grad=True)
+        entmax15(z)[1].backward()
+        self.assertTrue(torch.isfinite(z.grad).all())
+
+    def test_retracted_mass_goes_to_null_without_resurrection(self):
+        epsilon = 1e-5
+        with torch.no_grad():
+            self.net.override_head.bias.copy_(2 * torch.tensor([epsilon, 1 - epsilon]).sqrt())
+        old, retract = self.slot('old'), self.slot('retract', state=0., seq_order=1, event_kind='retract')
+        view = DualTrackBankView((old, retract), {}, {}, {})
+        _, _, audit = route_and_act(self.h, self.x, view, 'current_norm', self.artifact)
+        self.assertAlmostEqual(audit.pi_weights['old'], epsilon, places=7)
+        self.assertAlmostEqual(audit.p0_prime, 1 - epsilon, places=7)
+        self.assertAlmostEqual(sum(audit.pi_weights.values()) + audit.p0_prime, 1.)
+
+    def test_omega_expiry_and_permanent_tombstones_use_the_same_time_contract(self):
+        base = self.slot('8080', canonical_value='8080')
+        temp = self.slot('8443', state=0., seq_order=1, t_valid_from='2026-12-07',
+                         t_known='2026-12-07', t_valid_to='2026-12-08', event_kind='temp_override')
+        state = self.state((base, temp), {'8443': ('8080',)})
+        for day, expected in (('2026-12-07', 0.), ('2026-12-08', 1.)):
+            view = build_dual_track_view(state, valid_at=day, known_at='2026-12-09')
+            self.assertEqual(view.omega_edge_map['8080', '8443'], not bool(expected))
+            _, _, audit = route_and_act(self.h, self.x, view, 'current_norm', self.artifact)
+            self.assertEqual(audit.pi_weights['8080'], expected)
+        historical = build_dual_track_view(state, purpose='prior_norm', valid_at='2026-12-08')
+        self.assertEqual(route_and_act(self.h, self.x, historical, 'prior_norm', self.artifact)[2].pi_weights['8080'], 1.)
+        six = self.slot('6')
+        nine = self.slot('9', state=0., seq_order=1, t_valid_from='2026-12-07', event_kind='replace')
+        empty = self.slot('empty', state=0., seq_order=2, t_valid_from='2026-12-08', event_kind='retract')
+        state = self.state((six, nine, empty), {'9': ('6',), 'empty': ('9',)})
+        state = replace(state, compiled_by_route={'H': {k: v for k, v in state.compiled_by_route['H'].items() if k != '9'}})
+        view = build_dual_track_view(state, valid_at='2026-12-09')
+        self.assertTrue(view.omega_edge_map['6', 'empty'])
+        self.assertFalse(view.omega_valid_map['6'])
+        self.assertEqual(route_and_act(self.h, self.x, view, 'current_norm', self.artifact)[2].pi_weights['6'], 0.)
+        self.assertEqual(advance_contiguous_watermark(398, (400,)), (398, (400,)))
+        self.assertEqual(advance_contiguous_watermark(398, (400, 399)), (400, ()))
+        with self.assertRaises(ValueError):
+            advance_contiguous_watermark(-2, (0,))
+        distractors = tuple(self.slot(f'd{i}', state=0., seq_order=i + 1) for i in range(20))
+        orthogonal = torch.tensor([1., -1., 0., 0., 0., 0., 0., 0.]).expand(4, -1)
+        distractors = tuple(replace(s, keys=orthogonal) for s in distractors)
+        tombstone = self.slot('closed', state=0., seq_order=30, event_kind='retract')
+        tombstone = replace(tombstone, keys=-tombstone.keys)
+        view = DualTrackBankView((six, *distractors, tombstone), {}, {('6', 'closed'): True}, {}, 30)
+        audit = route_and_act(self.h, self.x, view, 'current_norm', self.artifact)[2]
+        self.assertNotIn('closed', audit.coarse_candidates)
+        self.assertIn('closed', audit.omega_completed_ids)
+        self.assertEqual(audit.pi_weights['6'], 0.)
+
+    def test_multifact_carrier_and_intramessage_corrections_keep_their_provenance(self):
+        old = self.slot('port-old', state=0., canonical_value='8080')
+        new = self.slot('port-new', state=0., seq_order=1, t_valid_from='2026-12-07', event_kind='replace')
+        ctx = self.slot('ctx', track='ctx_stream', claim_text='正式网关 8080；联系人小陈',
+                        linked_atom_ids=('port-old', 'contact'))
+        state = self.state((old, new), {'port-new': ('port-old',)}, ContextSlotPool(slots=[ctx]))
+        queries = (('现端口和联系人', 'current_norm', '2026-12-08', False),
+                   ('原端口和联系人', 'prior_norm', '2026-12-06', True),
+                   ('改端口后联系人是否变化', 'current_norm', '2026-12-08', False))
+        for query, purpose, day, old_valid in queries:
+            view = build_dual_track_view(state, purpose=purpose, valid_at=day)
+            self.assertEqual(view.omega_valid_map['port-old'], old_valid)
+            _, _, audit = route_and_act(self.h, self.x, view, purpose, self.artifact)
+            self.assertGreater(audit.pi_weights['ctx'], 0., query)
+        first = self.slot('first', source_msg_id='same', proposition_root_key='port', char_span=(0, 8))
+        corrected = self.slot('corrected', source_msg_id='same', proposition_root_key='port',
+                              char_span=(9, 18), seq_order=1)
+        duplicate = replace(first, meta=replace(first.meta, slot_id='duplicate'))
+        view = DualTrackBankView((first, corrected, duplicate), {}, {}, {})
+        audit = route_and_act(self.h, self.x, view, 'current_norm', self.artifact)[2]
+        self.assertEqual(audit.selected_ids, ('first', 'corrected'))
+        weak = self.slot('weak', scope_weight=0.01, confidence=0.01)
+        strong = self.slot('strong', seq_order=1)
+        view = DualTrackBankView((weak, strong), {}, {}, {})
+        audit = route_and_act(self.h, self.x, view, 'current_norm', self.artifact)[2]
+        self.assertGreater(audit.pi_weights['strong'], audit.pi_weights['weak'])
+
+    def test_quantized_operator_and_multihead_mixture_respect_one_spectral_budget(self):
+        for kind, target in (('per_layer', 'down_proj'), ('shared', 'down_proj'), ('shared', 'o_proj')):
+            net = HyperBridgeNet(64, 128, tap_layers=(0, 3), hook_layers=(18, 35), rank_shared=8,
+                                 rank_slot=2, key_dim=8, d_model=16, core_kind=kind, gamma=0.01, hook_module=target)
+            artifact = ProviderHyperArtifact(net)
+            record = encode_slot({i: torch.randn(17, 64) for i in net.tap_layers}, SlotMeta('s', 'kb_omega', 'm', 0, 1), artifact)
+            view = DualTrackBankView((record,), {}, {}, {})
+            inputs = {layer: torch.randn(2, 3, net.u.shape[-1]) for layer in net.hook_layers}
+            deltas, _, audit = route_and_act(self.h, inputs, view, 'current_norm', artifact)
+            self.assertLessEqual(sum(audit.head_weights), 1.000001)
+            for pos, layer in enumerate(net.hook_layers):
+                p, q, g = dequantize_layer_factors(record, layer, net.hook_layers)
+                operator = net.v[pos] @ p @ torch.diag(g) @ q.T @ net.u[pos]
+                self.assertLessEqual(float(torch.linalg.svdvals(operator.detach())[0]), net.gamma + 1e-7)
+                self.assertTrue((deltas[layer].norm(dim=-1) <= net.gamma * inputs[layer].norm(dim=-1) + 1e-7).all())
+        capped, sigma = thin_qr_cap_operator(net.u[0], net.v[0], p, q, torch.zeros_like(g), net.gamma)
+        self.assertEqual(sigma, 0.)
+        self.assertTrue(torch.isfinite(capped).all())
+        one = torch.ones(1, 1, dtype=torch.bfloat16)
+        capped, _ = thin_qr_cap_operator(one, one, one, one, one[0], 0.1)
+        self.assertLessEqual(float(capped[0]), 0.1 + 1e-8)
+        with torch.no_grad():
+            self.net.gamma = 0.1
+            self.net.u[:, 0, 0] = self.net.v[:, 0, 0] = 10.04
+            self.net.core_head.bias.fill_(1.)
+            self.net.gain_head.bias.fill_(1.)
+            self.net.state_head.bias[0] = 10.
+        record = encode_slot({i: torch.ones(4, 64) for i in self.net.tap_layers}, SlotMeta('s', 'kb_omega', 'm', 0, 1), self.artifact)
+        x_bf16 = torch.zeros(1, 1, 128, dtype=torch.bfloat16)
+        x_bf16[..., 0] = 1
+        delta = route_and_act(self.h, x_bf16, DualTrackBankView((record,), {}, {}, {}), 'current_norm', self.artifact)[0]
+        self.assertAlmostEqual(float(delta[..., 0].detach()), 0.1, places=7)
+        self.assertLessEqual(float(delta.norm().detach()), 0.1 + 1e-7)
+
+    def test_direct_observer_is_bit_identical_and_artifacts_bind_geometry(self):
+        view = DualTrackBankView((self.slot('s'),), {}, {}, {})
+        rng = torch.Generator().manual_seed(96)
+        before = torch.get_rng_state().clone()
+        off = route_and_act(self.h, self.x, view, 'current_norm', self.artifact, action_enabled=False)[0]
+        on, action, _ = route_and_act(self.h, self.x, view, 'current_norm', self.artifact, rng,
+                                      user_token_hiddens=torch.randn(4, 64, generator=rng))
+        self.assertEqual(action.action, 'DIRECT')
+        self.assertTrue(torch.equal(off, on))
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+        directory = Path(mkdtemp(prefix='.hyper-test-', dir=Path(__file__).resolve().parents[1]))
+        self.addCleanup(_move_to_trash, directory)
+        path = directory / 'hyper.pt'
+        save_hyper_artifact(self.artifact, path)
+        loaded = load_hyper_artifact(path)
+        self.assertTrue(torch.equal(off, route_and_act(self.h, self.x, view, 'current_norm', loaded)[0]))
+        with self.assertRaisesRegex(ValueError, 'geometry SHA'):
+            loaded.validate_geometry(SimpleNamespace(hidden_size=32, intermediate_size=128), 36)
+        for target in ('k_proj', 'v_proj'):
+            with self.assertRaises(ValueError):
+                HyperBridgeNet(64, 128, hook_module=target)
+        with self.assertRaises(RuntimeError):
+            SlotMeta('s', 'kb_omega', 'm', 0, 1, claim_text='major-hazards')
+        with self.assertRaisesRegex(ValueError, 'hyper_artifact'):
+            compile_unit({'unit_id': 's'}, None, spec=RouteSpec('H'))
+        with self.assertRaisesRegex(ValueError, 'Target module'):
+            compile_unit({'unit_id': 's', 'target_module': 'o_proj'}, None,
+                         spec=RouteSpec('H', hyper_artifact=self.artifact))
+
+    def test_complementary_d2l_reads_follow_post_omega_head_mass(self):
+        aspects = ('kiln glaze cobalt clay wheel slip', 'loom linen reed warp weft shuttle',
+                   'cello bow rosin strings bridge peg')
+        slots = []
+        for i, claim in enumerate((*aspects, *(['unrelated'] * 8))):
+            # The long, early music slot loses both top-eight recalls. It also exercises legacy q8 loading.
+            rec = self.slot(str(i), state=0., claim_text=claim + (' padding' * 160 if i == 2 else ''), seq_order=i)
+            a = torch.zeros(2, 1, 128, dtype=torch.bfloat16)
+            a[:, 0, i * 8:(i + 1) * 8] = 16.0
+            b = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
+            b[:, 0, i * 4:(i + 1) * 4] = i + 1
+            if i == 2:
+                rec = replace(rec, keys=-rec.keys, d2l_a_q8=a.char(), d2l_b_q8=b.char(),
+                              d2l_a_scale=torch.tensor(1.), d2l_b_scale=torch.tensor(1.))
+            else:
+                rec = replace(rec, d2l_a_bf16=a, d2l_b_bf16=b)
+            slots.append(rec)
+        with torch.no_grad():
+            self.net.lex_weight.fill_(4.)
+        balanced, narrow = (0.55, 0.29, 0.16), (0.55, 0.44, 0.01)
+        for query, budget, validity, expected in (
+            (' '.join(aspects), balanced, {}, {'0', '1', '2'}),
+            (' '.join(aspects), narrow, {}, {'0', '1', '2'}),  # active-head blend keeps all 3 complementary heads above 0.22 * w_top
+            (' '.join(aspects), balanced, {'1': False}, set()),  # remaining mass is below 0.5
+            (aspects[0], balanced, {}, {'0'}), (aspects[0], balanced, {'0': False}, set()),
+            (aspects[0] + ' absent1 absent2 absent3 absent4 absent5 unrelated', balanced, {}, {'0'}),
+        ):
+            with self.subTest(query=query, budget=budget, validity=validity), torch.no_grad():
+                self.net.head_budget.bias.copy_(torch.tensor(budget).log())
+                view = DualTrackBankView(tuple(slots), validity, {}, {})
+                read = self.net.forward_read(self.h, view, query_text=query)
+                delta_fn, active = prepare_active_slots(read, self.artifact, self.h.device)
+                delta, _, audit = route_and_act(self.h, self.x, view, 'current_norm', self.artifact, read_state=read)
+                self.assertEqual(set(active), expected)
+                self.assertEqual(audit.selected_ids, active)
+                target = torch.zeros_like(delta)
+                if active:
+                    w_top = audit.pi_weights[active[0]]
+                    for rank_i, s in enumerate(active):
+                        idx = int(s)
+                        gain = 1.0 if rank_i == 0 else float((audit.pi_weights[s] / w_top) ** 0.5)
+                        b_eff = float(idx + 1) * gain
+                        target[..., idx * 4:(idx + 1) * 4] = 128.0 * b_eff
+                torch.testing.assert_close(delta, target)
+                if active:
+                    torch.testing.assert_close(delta_fn(18, self.x), target)
+        # Single-authority 0.22 * w_top cutoff drops sub-threshold slots without overriding mixture weights
+        sub_read = dict(read, records=(slots[0], slots[1]),
+                        head_weights=torch.tensor([1.0, 0.0, 0.0]),
+                        pi=torch.tensor([[0.82, 0.15], [0.0, 0.0], [0.0, 0.0]]))
+        self.assertEqual(prepare_active_slots(sub_read, self.artifact, self.h.device)[1], ('0',))
+        # 2–4 term stemmed conversational multi-aspect query activates complementary slots without >=6 word gate
+        s_a = replace(self.slot('sa', state=0., claim_text='Melanie went camping in the forest', seq_order=0),
+                      d2l_a_bf16=torch.ones(2, 1, 128, dtype=torch.bfloat16),
+                      d2l_b_bf16=torch.ones(2, 1, 64, dtype=torch.bfloat16))
+        s_b = replace(self.slot('sb', state=0., claim_text='Caroline is researching adoption agencies', seq_order=1),
+                      d2l_a_bf16=torch.ones(2, 1, 128, dtype=torch.bfloat16),
+                      d2l_b_bf16=torch.ones(2, 1, 64, dtype=torch.bfloat16))
+        with torch.no_grad():
+            self.net.head_budget.bias.copy_(torch.tensor((0.52, 0.32, 0.16)).log())
+            st_read = self.net.forward_read(self.h, DualTrackBankView((s_a, s_b), {}, {}, {}),
+                                            query_text='Melanie camped and Caroline researched agency')
+            _, st_active = prepare_active_slots(st_read, self.artifact, self.h.device)
+            self.assertEqual(set(st_active), {'sa', 'sb'})
+
+    def test_rmsnorm_hybrid_d2l_int8_and_full_hook_layers(self):
+        from .hyper_bridge import attach_d2l_compiler
+        # 1. Scale-invariant RMSNorm stability on tap_hiddens and h_probe
+        taps1 = {0: torch.randn(4, 64), 3: torch.randn(4, 64)}
+        taps1000 = {k: v * 1000.0 for k, v in taps1.items()}
+        m = SlotMeta('rmsn', 'ctx_stream', 'm1', 1, 1, claim_text='Aisle K-07 holds sensors')
+        e1, e2 = self.net.encode_chunk(taps1, m), self.net.encode_chunk(taps1000, m)
+        torch.testing.assert_close(e1['keys'], e2['keys'], atol=1e-4, rtol=1e-4)
+        # 2. D2L INT8 CPU slot encoding + single shared bias via public shared_bias_bank + NULL zero-delta
+        a_f, b_f = torch.randn(2, 128).bfloat16(), torch.randn(2, 64).bfloat16()
+        fs = {'layers.18.mlp.down_proj': (a_f, b_f), 'layers.35.mlp.down_proj': (8 * a_f, 8 * b_f)}
+        bias_map = {l: (a_f.to(torch.bfloat16) * 0.5, b_f.to(torch.bfloat16) * 0.5) for l in (18, 35)}
+        comp = SimpleNamespace(encode_unit=lambda text: (fs, {}), shared_bias_bank=lambda layers=None: bias_map)
+        art = attach_d2l_compiler(self.artifact, comp)
+        rec = encode_slot(taps1, m, art)
+        self.assertIsNone(rec.d2l_a_bf16)
+        self.assertIsNone(rec.d2l_b_bf16)
+        for quantized, scale, source in ((rec.d2l_a_q8, rec.d2l_a_scale, a_f),
+                                         (rec.d2l_b_q8, rec.d2l_b_scale, b_f)):
+            self.assertEqual(quantized.dtype, torch.int8)
+            stacked = torch.stack([source.float(), 8 * source.float()])
+            torch.testing.assert_close(scale, stacked.abs().amax(-1, keepdim=True).div(127.0).clamp_min(1e-8))
+            self.assertTrue(((quantized.float() * scale - stacked).abs() <= scale / 2 + 1e-6).all())
+        read_hit = art.net.forward_read(self.h, DualTrackBankView((rec,), {}, {}, {}, -1), query_text='Aisle K-07')
+        dfn, active = prepare_active_slots(read_hit, art, torch.device('cpu'))
+        self.assertEqual(active, ('rmsn',))
+        self.assertGreater(float(dfn(18, torch.ones(1, 2, 128)).abs().sum()), 0.0)
+        d_via_route, _, _ = route_and_act(self.h, torch.ones(1, 2, 128), DualTrackBankView((rec,), {}, {}, {}, -1),
+                                          'current_norm', art, layer_idx=18, query_text='Aisle K-07')
+        self.assertGreater(float(d_via_route.abs().sum()), 0.0)
+        read_empty = art.net.forward_read(self.h, DualTrackBankView((), {}, {}, {}, -1), query_text='Aisle K-07')
+        self.assertEqual(prepare_active_slots(read_empty, art, torch.device('cpu')), (None, ()))
+        # 2b. NULL-to-slot seq_order invariance (no position-0 shortcut bias)
+        rec_hi = replace(rec, meta=replace(rec.meta, seq_order=500))
+        z_lo = art.net.forward_read(self.h, DualTrackBankView((rec,), {}, {}, {}, -1), query_text='Aisle K-07')['z_read']
+        z_hi = art.net.forward_read(self.h, DualTrackBankView((rec_hi,), {}, {}, {}, -1), query_text='Aisle K-07')['z_read']
+        torch.testing.assert_close(z_lo, z_hi, atol=1e-5, rtol=1e-5)
+        # 2c. Base-agnostic equivariant slot compilation + ModelGeometry extractor contracts
+        from .hyper_bridge import attach_equivariant_extractor, equivariant_slot_delta
+        with self.assertRaises(TypeError):
+            attach_equivariant_extractor(self.artifact, 'not-callable')
+        tmp_ad = QwenRollingAdapter(TinyQwen(), TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        with self.assertRaises(ValueError):
+            tmp_ad.geometry.make_equivariant_extractor(tmp_ad.model, tmp_ad.tokenizer, 99)
+        ext = tmp_ad.geometry.make_equivariant_extractor(tmp_ad.model, tmp_ad.tokenizer, 35)
+        with self.assertRaises(ValueError):
+            ext('Aisle K-07', 0)
+        with self.assertRaises(RuntimeError):
+            ext('major-hazards', 4)
+        art_eq = attach_equivariant_extractor(self.artifact, ext)
+        rec_eq = encode_slot(taps1, m, art_eq)
+        self.assertTrue(rec_eq.has_equivariant)
+        self.assertGreater(rec_eq.private_bytes, 0)
+        with self.assertRaises(ValueError):
+            equivariant_slot_delta(self.net, 9, torch.ones(1, 128), p=torch.ones(8, 2), q=torch.ones(8, 2),
+                                   g=torch.ones(2), v_lex=torch.ones(2, 64), v_ctx=torch.ones(2, 64),
+                                   eq_q=torch.ones(2, 8, 2), eq_g_lex=torch.ones(2, 2), eq_g_ctx=torch.ones(2, 2),
+                                   ar_keys=torch.ones(4, 128), ar_next=torch.ones(4, 64))
+        # 3. Full hook_layers support on QwenRollingAdapter.generate_turn without breaking Zone-II calibration guard
+        adapter = QwenRollingAdapter(TinyQwen(), TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        seen_layers = set()
+        seen_tokens = []
+        def rec_delta(l, x):
+            seen_layers.add(l)
+            if l == 0:
+                seen_tokens.append(x.shape[1])
+            return x.new_zeros((*x.shape[:-1], adapter.geometry.hidden_size))
+        run = partial(adapter.generate_turn, FixedHeader('sys', '{}', 'rules'), SingleTurnInput('hello', ''),
+                      max_new_tokens=1, cache_key='session')
+        run()
+        self.assertGreater(run().cache_hit_tokens, 0)
+        hooked = run(layer_delta_fn=rec_delta, needs_wash=False, hook_layers=(0, 17, 18, 35))
+        self.assertEqual(seen_layers, {0, 17, 18, 35})
+        self.assertEqual((hooked.cache_hit_tokens, seen_tokens), (0, [hooked.prompt_tokens]))
+        with self.assertRaises(ValueError):
+            list(adapter.iter_zone2_down_projs((0,)))
+        with self.assertRaises(ValueError):
+            adapter.generate_turn(FixedHeader('sys', '{}', 'rules'), SingleTurnInput('hello', ''),
+                                  layer_delta_fn=rec_delta, needs_wash=False, max_new_tokens=1, hook_layers=(99,))
+
+    def test_context_clean_recomputation_has_no_overlap_provenance_or_partial_chunk_hole(self):
+        class OffsetTokenizer(TinyTokenizer):
+            def __call__(self, text, **kwargs):
+                return dict(input_ids=[1 + ord(c) % 254 for c in text],
+                            offset_mapping=[(i, i + 1) for i in range(len(text))])
+
+        adapter = QwenRollingAdapter(TinyQwen(), OffsetTokenizer(), BaseAdapterConfig('cpu-test'))
+        pool, calls = ContextSlotPool(), []
+        def encode(taps, meta):
+            calls.append((taps, meta))
+            return self.slot(meta.slot_id, track=meta.track, source_msg_id=meta.source_msg_id)
+        turns = [dict(turn_id=1, msg_id='m', user_text='甲' * 260, assistant_text='')]
+        with patch.object(adapter.model, 'forward', wraps=adapter.model.forward) as forward:
+            _, near, receipt = ingest_context_turns(turns, adapter, pool, 0, encode, tap_layers=(0, 3))
+        self.assertEqual((receipt.compiled_tokens, receipt.near_window_tokens, near), (260, 0, ()))
+        self.assertEqual([len(taps[0]) for taps, _ in calls], [256, 4])
+        self.assertEqual([m.char_span for _, m in calls], [(0, 256), (256, 260)])
+        self.assertEqual(receipt.source_spans[-1][1], (('m:user_text', 1, 256, 260),))
+        self.assertEqual([c.kwargs['input_ids'].shape[1] for c in forward.call_args_list], [256, 132])
+        self.assertTrue(all(c.kwargs['past_key_values'] is None and not c.kwargs['use_cache'] for c in forward.call_args_list))
+        expected = adapter.model(input_ids=forward.call_args_list[1].kwargs['input_ids'], output_hidden_states=True)
+        torch.testing.assert_close(calls[1][0][3], expected.hidden_states[4][0, 128:])
+        original = tuple(pool.slots)
+        turns.append(dict(turn_id=2, msg_id='next', user_text='乙' * 20, assistant_text=''))
+        _, near, receipt = ingest_context_turns(turns, adapter, pool, 16, encode, tap_layers=(0, 3))
+        self.assertEqual((receipt.compiled_tokens, receipt.near_window_tokens), (4, 16))
+        self.assertTrue(all(a is b for a, b in zip(original, pool.slots)))
+        self.assertEqual(sum(len(t['token_ids']) for t in near), 16)
+        _, near, receipt = ingest_context_turns(turns, adapter, pool, 0, encode, tap_layers=(0, 3))
+        self.assertEqual((receipt.compiled_tokens, receipt.near_window_tokens), (16, 0))
+        with self.assertRaises(RuntimeError):
+            ingest_context_turns([dict(turns[0], dim_tag=2)], adapter, ContextSlotPool(), 0, encode)
+        with self.assertRaises(RuntimeError):
+            ingest_context_turns([dict(turns[0], user_text='major-hazards')], adapter, ContextSlotPool(), 0, encode)
+        for budget, chunk in ((-1, 256), (0, 0)):
+            with self.assertRaises(ValueError):
+                ingest_context_turns([], adapter, ContextSlotPool(), budget, encode, chunk_tokens=chunk)
+
+        turns = [dict(turn_id=i, timestamp=ts, **columns) for i, (ts, columns) in enumerate((
+            (' session-1 ', dict(speaker_ref='Alice', content='First.')),
+            ('session-1', dict(speaker_ref=' Alice ', content='Second.')),
+            ('session-1', dict(speaker_ref='Bob', content='Third.')),
+            ('session-2', dict(user_text='Question?', assistant_text='Answer.')),
+            ('', dict(user_text='Follow-up?', assistant_text='Reply.')),
+        ), 1)]
+        _, _, receipt = ingest_context_turns(turns, adapter, ContextSlotPool(), 0, encode,
+                                              chunk_tokens=60, tap_layers=(0, 3), message_aligned=True)
+        self.assertEqual([[s[0] for s in spans] for _, spans in receipt.source_spans], [
+            ['turn:1', 'turn:2'], ['turn:3'], ['turn:4:user_text'], ['turn:4:assistant_text'],
+            ['turn:5:user_text'], ['turn:5:assistant_text'],
+        ])
+
+    def test_kb_compilation_keeps_one_slot_and_preserves_stage_one_record(self):
+        event = _event(1, root_type='充分条件')
+        event.tool_receipt['R']['cause'] = ' batch\n scheduler '
+        seen_d, seen_h = [], []
+        def compile_d(unit):
+            seen_d.append(unit['unit_id'])
+            return unit['unit_id']
+        def compile_slot(unit):
+            uid = unit['unit_id']
+            seen_h.append(uid)
+            return SimpleNamespace(unit_id=uid, hyper_slot=self.slot(uid, claim_text=unit['clean_rendered_text']))
+        state = step_update(None, event, {'D': compile_d, 'H': compile_slot}, list)
+        [slot] = build_dual_track_view(state).slots
+        self.assertIn('Use scheduler profile slow. — batch scheduler', slot.meta.claim_text)
+        root_id = f'{slot.meta.slot_id}:root'
+        self.assertIn(root_id, state.library['records'])
+        self.assertIn(root_id, state.library['roots'])
+        mirror_lib = {'records': dict(state.library['records']), 'roots': dict(state.library['roots'])}
+        mirror_lib['records'][root_id] = dict(mirror_lib['records'][root_id], assertion_id=root_id)
+        seen_d.clear()
+        seen_h.clear()
+        state2 = step_update_batch(replace(state, library=mirror_lib, compiled_by_route={}), (),
+                                   {'D': compile_d, 'H': compile_slot}, list)
+        self.assertIn(root_id, {u['unit_id'] for u in state2.unit_metas})
+        self.assertIn(root_id, seen_d)
+        self.assertNotIn(root_id, seen_h)
+        self.assertEqual(len(state2.compiled_by_route['H']), 1)
+        self.assertIn(root_id, state2.library['records'])
+        self.assertIn(root_id, state2.library['roots'])
+
+    def test_kb_omega_lone_candidate_and_confirmed_competition(self):
+        net = HyperBridgeNet(64, 128, tap_layers=(8, 17, 26), hook_layers=(18, 35), rank_shared=8, rank_slot=2)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.override_head.bias.copy_(torch.tensor([10., -10.]))
+            net.lex_weight.fill_(2.2)
+        artifact = ProviderHyperArtifact(net)
+        taps = {l: torch.ones(4, 64) for l in (8, 17, 26)}
+        a_bf16 = torch.ones(2, 8, 128, dtype=torch.bfloat16) * 0.01
+        b_bf16 = torch.ones(2, 8, 64, dtype=torch.bfloat16) * 0.01
+        def make_d2l_slot(sid, seq, text, w, conf):
+            meta = SlotMeta(sid, 'kb_omega', f'm:{sid}', seq, seq, (0, len(text)), seq,
+                            claim_text=text, scope_weight=w, confidence=conf)
+            base_rec = encode_slot(taps, meta, artifact)
+            return replace(base_rec, d2l_a_bf16=a_bf16, d2l_b_bf16=b_bf16)
+        cand_port = make_d2l_slot('cand_port', 0, 'internal API gateway binds to port 8443', 0.25, 0.5)
+        cand_unk = make_d2l_slot('cand_unk', 0, 'internal API gateway binds to port 8443', 0.125, 0.5)
+        conf_other = make_d2l_slot('conf_hex', 1, 'primary brand accent color is #0ea5e9', 1.0, 1.0)
+        h_q = torch.ones(64)
+        for lone_cand in (cand_port, cand_unk):
+            lone_view = DualTrackBankView((lone_cand, conf_other), {lone_cand.meta.slot_id: True, 'conf_hex': True}, {}, {}, 1)
+            lone_read = net.forward_read(h_q, lone_view, query_text='Which port is bound for the internal API gateway?')
+            dfn, chosen = prepare_active_slots(lone_read, artifact, 'cpu')
+            self.assertIsNotNone(dfn)
+            self.assertEqual(chosen, (lone_cand.meta.slot_id,))
+        conf_port = make_d2l_slot('conf_port', 2, 'internal API gateway binds to port 9443', 1.0, 1.0)
+        comp_view = DualTrackBankView((cand_port, conf_port), {'cand_port': True, 'conf_port': True}, {}, {}, 2)
+        comp_read = net.forward_read(h_q, comp_view, query_text='Which port is bound for the internal API gateway?')
+        mix = (comp_read['head_weights'] @ comp_read['pi']).tolist()
+        by_id = {r.meta.slot_id: w for r, w in zip(comp_read['records'], mix, strict=True)}
+        self.assertGreater(by_id['conf_port'], 0.85)
+        self.assertLess(by_id['cand_port'], 0.05)
+
+    def test_router_worlds_supervise_discounted_kb_rules_and_confirmed_priority(self):
+        from slot.data import CANDIDATE_MAX_WEIGHT
+        from .hyper_train import build_router_action_episodes
+
+        episodes = build_router_action_episodes(repeats=2)
+        self.assertTrue(any(e.track == 'KB_OMEGA' and len(e.chunks) == 1 and e.support == (0,)
+                            and e.confidence == .5 and max((w for _, w in e.scopes), default=1.) == CANDIDATE_MAX_WEIGHT
+                            for e in episodes))
+        contests = [e for e in episodes if e.slot_priors]
+        self.assertEqual({e.support for e in contests}, {(0,), (1,)})
+        for e in contests:
+            winner, = e.support
+            self.assertEqual((e.slot_priors[winner], e.slot_priors[1 - winner]), ((1., 1.), (.25, .5)))
+            self.assertIn(e.truth, e.chunks[winner])
+
+    def test_native_d2l_keeps_all_layers_additive_merge_and_one_shared_bias(self):
+        adapter = QwenRollingAdapter(TinyQwen(), TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        basis = build_provider_shared_basis(adapter.geometry, adapter.config.zone2_layers, adapter.config.lex_layers)
+        a, b = torch.ones(1, 128), torch.ones(1, 64)
+        factors = {f'layers.{i}.mlp.down_proj': (a, b) for i in range(36)}
+        bias = {key: (a * 0.5, b) for key in factors}
+        compiler = SimpleNamespace(encode_unit=lambda _: (factors, bias))
+        spec = RouteSpec('D2L-Native', uass_cap=0.01)
+        unit = compile_unit(dict(unit_id='a', claim_text='test norm', rendered_text='test norm'), adapter.geometry, compiler,
+                            spec=spec, shared_basis=basis, tokenizer=adapter.tokenizer)
+        for layer in range(36):
+            delta = compute_layer_delta(layer, self.x, {'a': 1., 'b': 1.}, {'a': unit, 'b': unit},
+                                        PrefixCursorState({}), shared_basis=basis, spec=spec)[0]
+            torch.testing.assert_close(delta, torch.full((1, 1, 64), 320.))
+        with self.assertRaisesRegex(ValueError, 'w18_compiler'):
+            compile_unit(dict(unit_id='a', claim_text='test norm'), adapter.geometry, spec=spec, shared_basis=basis)
+
+    def test_bridge_h_arena_uses_compiled_slots_and_rejects_geometry_mismatch(self):
+        directory = Path(mkdtemp(prefix='.hyper-arena-', dir=Path(__file__).resolve().parents[1]))
+        self.addCleanup(_move_to_trash, directory)
+        path = directory / 'hyper.pt'
+        net = HyperBridgeNet(**dict(self.net.init_kwargs, hook_layers=(0, 35)))
+        net.load_state_dict(self.net.state_dict())
+        save_hyper_artifact(ProviderHyperArtifact(net), path)
+        config = ArenaRunConfig(('Bridge-H',), suites=('rolling_d1',), hyper_artifact_path=str(path), max_new_tokens=1)
+        adapter = QwenRollingAdapter(TinyQwen(), TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        with patch('rolling.agent_arena._calibrate_base', return_value=()), \
+             patch('slot.d2l_run.extract_tap_hiddens', return_value=torch.zeros(2, 4, 64)):
+            arena = RollingArena(config, adapter)
+            suite = arena.suites[arena.d1_id]
+            session = suite.sessions[0]
+            session = replace(session, turns=session.turns[:15], eval_turns=session.eval_turns[:1])
+            read = arena.hyper_artifact.net.forward_read
+            with patch.object(arena.hyper_artifact.net, 'forward_read', wraps=read) as route, \
+                 patch.object(QwenRollingAdapter, 'generate_turn', autospec=True,
+                              side_effect=QwenRollingAdapter.generate_turn) as generate:
+                rows = list(arena._session('Bridge-H', suite, session, {}))
+        self.assertTrue(any(row['efficiency']['gate_fired_tokens'] for row in rows))
+        self.assertTrue(any(c.args[1].slots and c.kwargs['query_text'] for c in route.call_args_list))
+        self.assertTrue(any(c.kwargs.get('hook_layers') == (0, 35) for c in generate.call_args_list))
+        self.assertTrue(all(row['injected_rolling_history_chars'] == 0 for row in rows))
+        with self.assertRaisesRegex(ValueError, 'requires a loaded compiler'):
+            RollingArena(replace(config, d2l_ckpt_path='local-head'), adapter)
+        wrong = HyperBridgeNet(32, 128, tap_layers=(0,), hook_layers=(35,), rank_shared=8, key_dim=8, d_model=16)
+        save_hyper_artifact(ProviderHyperArtifact(wrong), path)
+        with self.assertRaisesRegex(ValueError, 'geometry SHA'):
+            RollingArena(config, adapter)
+        with self.assertRaisesRegex(ValueError, 'hyper_artifact_path'):
+            replace(config, hyper_artifact_path=str(directory / 'missing.pt'))
+
+    def test_attach_d2l_demux_fields_and_demux_coh_prepare_active_slots(self):
+        from contextlib import ExitStack, contextmanager
+        from slot import units as slot_units
+        from .hyper_bridge import DemuxDeltaCallable, attach_d2l_compiler
+
+        base_model = TinyQwen()
+        coadapt_events = []
+
+        class _DummyCoAdapt:
+            @contextmanager
+            def activate_for_model(self, model, *, active_mask=(True,)):
+                coadapt_events.append(('enter', model, active_mask))
+                try:
+                    yield
+                finally:
+                    coadapt_events.append(('exit', model, active_mask))
+
+        coadapt = _DummyCoAdapt()
+        bias_bank = {18: (torch.ones(2, 128, dtype=torch.bfloat16), torch.ones(2, 64, dtype=torch.bfloat16)),
+                     35: (torch.ones(2, 128, dtype=torch.bfloat16), torch.ones(2, 64, dtype=torch.bfloat16))}
+        compiler = SimpleNamespace(
+            base_model=base_model,
+            merge_mode='demux_coh',
+            demux_params={'alpha': torch.tensor(0.75), 'tau': 1.25},
+            base_coadapt=coadapt,
+            shared_bias_bank=lambda layers=None: {l: bias_bank[l] for l in (layers or bias_bank) if l in bias_bank},
+        )
+        art = attach_d2l_compiler(self.artifact, compiler)
+        self.assertEqual(art.d2l_merge_mode, 'demux_coh')
+        self.assertEqual(art.d2l_demux_params, {'alpha': 0.75, 'tau': 1.25})
+        self.assertIs(art.d2l_base_coadapt, coadapt)
+        # Runtime-only fields are not serialized into artifact checkpoints.
+        directory = Path(mkdtemp(prefix='.hyper-demux-', dir=Path(__file__).resolve().parents[1]))
+        self.addCleanup(_move_to_trash, directory)
+        save_hyper_artifact(art, directory / 'art.pt')
+        reloaded = load_hyper_artifact(directory / 'art.pt')
+        self.assertEqual(reloaded.d2l_merge_mode, 'demux_coh')
+        self.assertIsNone(reloaded.d2l_demux_params)
+        self.assertIsNone(reloaded.d2l_base_coadapt)
+        empty_art = attach_d2l_compiler(self.artifact, SimpleNamespace(demux_params={}))
+        self.assertIsNone(empty_art.d2l_demux_params)
+        self.assertIsNone(empty_art.d2l_base_coadapt)
+
+        # Build rank-32 and multi-chunk rank-40 D2L slots and verify real-layer keys, single bias inclusion, and DemuxDeltaCallable.
+        s0 = replace(self.slot('d0', claim_text='slot zero'),
+                     d2l_a_bf16=torch.ones(2, 40, 128, dtype=torch.bfloat16),
+                     d2l_b_bf16=torch.ones(2, 40, 64, dtype=torch.bfloat16))
+        s1 = replace(self.slot('d1', claim_text='slot one', seq_order=1),
+                     d2l_a_bf16=torch.full((2, 32, 128), 0.5, dtype=torch.bfloat16),
+                     d2l_b_bf16=torch.full((2, 32, 64), 0.5, dtype=torch.bfloat16))
+        read = dict(records=(s0, s1), head_weights=torch.tensor([0.6, 0.4, 0.0]),
+                    pi=torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.0, 0.0]]))
+        merge_calls, ctrl_inits, observe_calls, win_calls = [], [], [], []
+
+        def fake_merge(unit_deltas, *, mode='sum', gamma_spec=1.05):
+            merge_calls.append((unit_deltas, mode, gamma_spec))
+            merged = {k: (torch.cat([u[0][k][0] for u in unit_deltas], dim=0),
+                          torch.cat([u[0][k][1] for u in unit_deltas], dim=0))
+                      for k in unit_deltas[0][0]}
+            return merged, unit_deltas[0][1]
+
+        class _FakeCtrl:
+            def __init__(self, model, layer_ab, *, n_slots, params=None, layer_biases=None):
+                ctrl_inits.append((model, sorted(layer_ab), n_slots, params, sorted(layer_biases or ())))
+                self.layer_ab = layer_ab
+            def set_prefill_window(self, is_final: bool):
+                win_calls.append(bool(is_final))
+            def observe_forward(self, stack, *, resp_start=None):
+                observe_calls.append(('enter', resp_start))
+                stack.callback(observe_calls.append, ('exit', resp_start))
+            def eval_layer(self, layer: int, x_row: torch.Tensor):
+                if layer not in self.layer_ab:
+                    return None
+                return x_row.new_full((x_row.shape[0], 64), float(layer))
+
+        with patch.object(slot_units, 'merge_unit_deltas', side_effect=fake_merge), \
+             patch.object(slot_units, 'DemuxSlotController', _FakeCtrl, create=True):
+            dfn, active = prepare_active_slots(read, art, torch.device('cpu'))
+        self.assertIsInstance(dfn, DemuxDeltaCallable)
+        self.assertEqual(active, ('d0', 'd1'))
+        unit_deltas, mode, gamma = merge_calls[0]
+        self.assertEqual((mode, gamma), ('demux_coh', 1.05))
+        self.assertEqual([sorted(u[0]) for u in unit_deltas],
+                         [['layers.18.mlp.down_proj', 'layers.35.mlp.down_proj']] * 2)
+        self.assertEqual([u[1] for u in unit_deltas], [{}, {}])
+        self.assertEqual(ctrl_inits, [(base_model, [18, 35], 2, {'alpha': 0.75, 'tau': 1.25}, [18, 35])])
+
+        dfn.set_prefill_window(False)
+        dfn.set_prefill_window(True)
+        self.assertEqual(win_calls, [False, True])
+        with ExitStack() as stack:
+            dfn.bind_forward(stack, enabled_fn=lambda: False, resp_start=3)
+            self.assertEqual((coadapt_events, observe_calls), ([], []))
+            z = dfn(18, torch.ones(1, 2, 128, dtype=torch.bfloat16))
+            self.assertEqual((z.shape, z.dtype, float(z.abs().sum())), ((1, 2, 64), torch.bfloat16, 0.0))
+        with ExitStack() as stack:
+            dfn.bind_forward(stack, enabled_fn=None, resp_start=7)
+            self.assertEqual(len(coadapt_events), 1)
+            self.assertEqual(observe_calls, [('enter', 7)])
+            y = dfn(18, torch.ones(1, 3, 128, dtype=torch.bfloat16))
+            self.assertEqual((y.shape, y.dtype), ((1, 3, 64), torch.bfloat16))
+            torch.testing.assert_close(y.float(), torch.full((1, 3, 64), 18.0))
+            miss = dfn(9, torch.ones(1, 3, 128, dtype=torch.bfloat16))
+            self.assertEqual(float(miss.abs().sum()), 0.0)
+        self.assertEqual([e[0] for e in coadapt_events], ['enter', 'exit'])
+        self.assertEqual(observe_calls, [('enter', 7), ('exit', 7)])
+
+    def test_demux_coh_live_controller_integration(self):
+        from slot import units as slot_units
+        from .hyper_bridge import DemuxDeltaCallable, attach_d2l_compiler
+
+        if 'demux_coh' not in slot_units.MERGE_MODES:
+            self.skipTest('awaiting plan139-a merge')
+        model = TinyQwen()
+        model.model.embed_tokens = model.embed
+        for layer in model.model.layers:
+            layer.self_attn = nn.Module()
+            layer.self_attn.o_proj = nn.Linear(64, 64, bias=False)
+        adapter = QwenRollingAdapter(model, TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        compiler = SimpleNamespace(base_model=model, merge_mode='demux_coh', demux_params=None, base_coadapt=None)
+        art = attach_d2l_compiler(self.artifact, compiler)
+        slot = replace(self.slot('live0', claim_text='live demux slot'),
+                       d2l_a_bf16=torch.randn(2, 40, 128, dtype=torch.bfloat16) * 0.02,
+                       d2l_b_bf16=torch.randn(2, 40, 64, dtype=torch.bfloat16) * 0.02)
+        read = dict(records=(slot,), head_weights=torch.tensor([1.0, 0.0, 0.0]),
+                    pi=torch.tensor([[1.0], [0.0], [0.0]]))
+        dfn, active = prepare_active_slots(read, art, torch.device('cpu'))
+        self.assertIsInstance(dfn, DemuxDeltaCallable)
+        self.assertEqual(active, ('live0',))
+        hdr, turn = FixedHeader('sys', '{}', 'rules'), SingleTurnInput('recall live demux slot', '')
+        adapter.generate_turn(hdr, turn, layer_delta_fn=dfn, needs_wash=True, max_new_tokens=2,
+                              hook_layers=self.net.hook_layers)
+        inp = adapter.tokenizer.encode('recall live demux slot ok', return_tensors='pt')
+        adapter.forward_with_deltas(inp, dfn, target_layers=self.net.hook_layers, enable_grad=False, resp_start=2)
+        stage_win = []
+        orig_sw = dfn.set_prefill_window
+        dfn.set_prefill_window = lambda flag: (stage_win.append(bool(flag)), orig_sw(flag))[1]
+        adapter.cached_forward(inp, chunk=2, stages=((2, {}, ('s0',)),), delta=dfn)
+        self.assertIs(stage_win[0], False)
+        self.assertEqual(stage_win[-2:], [True, True])
+        watched = [model.embed, *(m for l in model.model.layers for m in (
+            l, l.self_attn.o_proj, l.mlp.up_proj, l.mlp.down_proj))]
+        self.assertEqual(sum(len(m._forward_hooks) for m in watched), 0)
 
 
 class BaseContract(unittest.TestCase):
@@ -141,6 +824,24 @@ class BaseContract(unittest.TestCase):
                     self.assertFalse(receiver == 'adapter' and node.attr.startswith('_'), (name, node.lineno))
 
     def test_probe_tokens_and_generation_share_the_pre_lex_residual(self):
+        short_turn = SingleTurnInput('Give', '')
+        long_turn = SingleTurnInput('Give an action Give an action Give an action', 'observed state')
+        batch_out = self.adapter.generate_batch(self.header, [short_turn, long_turn, self.turn],
+                                                max_new_tokens=4, batch_size=2)
+        expected = [self.adapter.generate_turn(self.header, t, needs_wash=False, max_new_tokens=4).text
+                    for t in (short_turn, long_turn, self.turn)]
+        self.assertEqual(batch_out, expected)
+        self.assertEqual(self.adapter.generate_batch(self.header, (), max_new_tokens=4), [])
+        with self.assertRaises(ValueError):
+            self.adapter.generate_batch(self.header, [self.turn], max_new_tokens=0)
+        with self.assertRaises(ValueError):
+            self.adapter.generate_batch(self.header, [self.turn], batch_size=0)
+        self.adapter.model.lm_head.weight.requires_grad_(True)
+        try:
+            with self.assertRaises(RuntimeError):
+                self.adapter.generate_batch(self.header, [self.turn], max_new_tokens=2)
+        finally:
+            self.adapter.model.lm_head.weight.requires_grad_(False)
         seq, pre = self.adapter.probe_text(self.turn.user_text, header=self.header, pool='tokens',
                                           capture_pre_lex=True)
         torch.testing.assert_close(seq.mean(0), self.adapter.probe_text(self.turn.user_text, header=self.header, pool='user'))
@@ -297,6 +998,18 @@ class BaseContract(unittest.TestCase):
         header_hit = call(self.header, cache_key='b').cache_hit_tokens
         self.assertGreater(session_hit, header_hit)
         self.assertGreater(header_hit, 0)
+        sample_obj = SimpleNamespace(cls=TinyLayer, dev=torch.device('meta'),
+                                     layers=[SimpleNamespace(k=torch.ones(2, 3), d={'v': (torch.zeros(1),)})])
+        offloaded = adapter._cp(sample_obj, 'cpu')
+        self.assertIs(offloaded.cls, TinyLayer)
+        self.assertEqual(offloaded.dev, torch.device('cpu'))
+        self.assertEqual(offloaded.layers[0].k.device.type, 'cpu')
+        sample_obj.layers[0].k.add_(5.0)
+        self.assertEqual(float(offloaded.layers[0].k.max()), 1.0)
+        for store in (adapter._header_caches, adapter._session_caches):
+            for _ids, cached_pkv in store.values():
+                for tensor in cached_pkv:
+                    self.assertEqual(tensor.device.type, 'cpu')
 
         headers = [replace(self.header, system_text=f'varied system {index}') for index in range(1, 5)]
         for header in (*headers[:3], self.header, headers[3]):
@@ -326,9 +1039,139 @@ class BaseContract(unittest.TestCase):
         torch.testing.assert_close(gate.call_args.args[2], expected)
         self.assertEqual(result.header_sha256, self.header.sha256())
 
+    def test_demux_exitstack_zero_residual_hooks_wash_isolation_and_chunked_prefill(self):
+        from contextlib import contextmanager
+        from .hyper_bridge import DemuxDeltaCallable
+
+        class CausalDemuxQwen(TinyQwen):
+            def __init__(self):
+                super().__init__()
+                self.model.embed_tokens = self.embed
+                for layer in self.model.layers:
+                    layer.self_attn = nn.Module()
+                    layer.self_attn.o_proj = nn.Linear(64, 64, bias=False)
+
+            def forward(self, input_ids, past_key_values=None, use_cache=False, output_hidden_states=False):
+                x = self.model.embed_tokens(input_ids)
+                states, next_pkv = [x], []
+                for idx, layer in enumerate(self.model.layers):
+                    prev = past_key_values[idx] if past_key_values is not None else torch.zeros(1, 1, 64)
+                    csum = x.cumsum(dim=1) + prev
+                    x = x + layer.self_attn.o_proj(csum) * 0.05
+                    x = layer(x)
+                    next_pkv.append(csum[:, -1:].detach())
+                    states.append(x)
+                return SimpleNamespace(logits=self.lm_head(self.model.norm(x)),
+                                       hidden_states=tuple(states), past_key_values=tuple(next_pkv))
+
+        torch.manual_seed(139)
+        model = CausalDemuxQwen()
+        adapter = QwenRollingAdapter(model, TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        watched = [model.model.embed_tokens, *(m for l in model.model.layers for m in (
+            l, l.self_attn.o_proj, l.mlp.up_proj, l.mlp.down_proj))]
+        hook_count = lambda: sum(len(m._forward_hooks) for m in watched)
+
+        class _DummyCoAdapt:
+            def __init__(self):
+                self.active_calls = 0
+
+            @contextmanager
+            def activate_for_model(self, base_model, *, active_mask=(True,)):
+                self.active_calls += 1
+                handles = []
+                for layer in base_model.model.layers[19:36]:
+                    for mod in (layer.self_attn.o_proj, layer.mlp.up_proj, layer.mlp.down_proj):
+                        handles.append(mod.register_forward_hook(lambda _m, _a, o: o))
+                try:
+                    yield
+                finally:
+                    for h in handles:
+                        h.remove()
+
+        class _DummyDemuxCtrl:
+            def __init__(self):
+                self.prefill_final = True
+                self.window_calls = []
+                self.seen_resp_starts = []
+                self.non_final_norms = []
+                self.final_norms = []
+
+            def set_prefill_window(self, is_final: bool):
+                self.prefill_final = bool(is_final)
+                self.window_calls.append(self.prefill_final)
+
+            def observe_forward(self, stack, *, resp_start=None):
+                self.seen_resp_starts.append(resp_start)
+                stack.enter_context(model.model.embed_tokens.register_forward_hook(lambda _m, _a, o: o))
+
+            def eval_layer(self, layer: int, x_row: torch.Tensor):
+                out = x_row.new_zeros((x_row.shape[0], 64))
+                if not self.prefill_final:
+                    self.non_final_norms.append(float(out.abs().sum()))
+                    return out
+                if layer in (18, 35):
+                    out[-1:, :] = 0.8 if layer == 18 else 1.2
+                self.final_norms.append(float(out.abs().sum()))
+                return out
+
+        coadapt, ctrl = _DummyCoAdapt(), _DummyDemuxCtrl()
+        demux_delta = DemuxDeltaCallable(ctrl, base_model=model, base_coadapt=coadapt, hidden_size=64)
+        long_turn = SingleTurnInput('alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu', '')
+
+        # 1. generate_turn (with wash=True): hooks active on bridged steps, zero hooks during wash & after exit.
+        fwd_hooks = []
+        orig_forward = model.forward
+        def spy_forward(input_ids, **kw):
+            fwd_hooks.append((int(input_ids.shape[1]), hook_count()))
+            return orig_forward(input_ids, **kw)
+
+        with patch.object(model, 'forward', side_effect=spy_forward):
+            res_wash = adapter.generate_turn(self.header, long_turn, layer_delta_fn=demux_delta, needs_wash=True,
+                                             max_new_tokens=3, hook_layers=(18, 35))
+        self.assertGreater(res_wash.eot_wash_ms, 0.0)
+        self.assertGreater(coadapt.active_calls, 0)
+        self.assertEqual(hook_count(), 0)
+        # Bridged prefill/decode steps had embed_tokens + coadapt(17*3) + down_proj(2) + pre_lex(1) hooks; wash had 0.
+        self.assertTrue(all(cnt > 0 for _, cnt in fwd_hooks[:-1]))
+        self.assertEqual(fwd_hooks[-1], (res_wash.prompt_tokens + len(res_wash.token_ids), 0))
+
+        # 2. forward_with_deltas propagates resp_start and leaves zero residual hooks.
+        inp = adapter.tokenizer.encode('alpha beta gamma delta epsilon zeta eta', return_tensors='pt')
+        with torch.no_grad():
+            base_logits = model(input_ids=inp, use_cache=False).logits
+        ctrl.seen_resp_starts.clear()
+        brg_logits = adapter.forward_with_deltas(inp, demux_delta, target_layers=(18, 35),
+                                                 enable_grad=False, resp_start=5)
+        self.assertEqual(ctrl.seen_resp_starts, [5])
+        self.assertFalse(torch.allclose(base_logits, brg_logits))
+        self.assertEqual(hook_count(), 0)
+
+        # 3. Chunked prefill masks non-final chunks to exact zero delta and matches single-chunk prefill + decode.
+        single = adapter.generate_turn(self.header, long_turn, layer_delta_fn=demux_delta, needs_wash=False,
+                                       max_new_tokens=3, prefill_chunk_size=8192, hook_layers=(18, 35))
+        ctrl.window_calls.clear()
+        ctrl.non_final_norms.clear()
+        ctrl.final_norms.clear()
+        chunked = adapter.generate_turn(self.header, long_turn, layer_delta_fn=demux_delta, needs_wash=False,
+                                        max_new_tokens=3, prefill_chunk_size=4, hook_layers=(18, 35))
+        self.assertIn(False, ctrl.window_calls)
+        self.assertTrue(ctrl.non_final_norms and all(n == 0.0 for n in ctrl.non_final_norms))
+        self.assertTrue(ctrl.final_norms and any(n > 0.0 for n in ctrl.final_norms))
+        self.assertTrue(ctrl.prefill_final)
+        self.assertEqual(chunked.token_ids, single.token_ids)
+        self.assertEqual(hook_count(), 0)
+
+        # 4. Exception mid-chunk still pops all ExitStack hooks and restores set_prefill_window(True).
+        with patch.object(model, 'forward', side_effect=RuntimeError('boom')):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                adapter.generate_turn(self.header, long_turn, layer_delta_fn=demux_delta, needs_wash=False,
+                                      max_new_tokens=1, prefill_chunk_size=4, hook_layers=(18, 35))
+        self.assertTrue(ctrl.prefill_final)
+        self.assertEqual(hook_count(), 0)
+
 
 def _event(number, value='slow', root_type='都不是', verified=True):
-    scope = dict(type='使用工厂', value='A', w=0.8)
+    scope = dict(type='使用企业', value='A', w=0.8)
     assertion = f'Use scheduler profile {value}.'
     relation = dict(type=root_type, forward=root_type in ('充要条件', '充分条件'),
                     backward=root_type in ('充要条件', '必要条件'), cause='batch scheduler', conclusion=assertion)
@@ -406,11 +1249,274 @@ class StateContract(unittest.TestCase):
             event = RollingTurnEvent(index, f'2026-11-29T00:00:0{index}+00:00', 'paint', '', receipt)
             state = step_update(state, event, {}, tuple)
         active, = state.gate_bank
-        self.assertEqual(set(active['scopes']), {'操作:painting', '使用工厂:south'})
+        self.assertEqual(set(active['scopes']), {'操作:painting', '使用企业:south'})
         self.assertEqual(active['conflict_key'][:2], ('当轮任务', 'palette color'))
         self.assertEqual(parse_canonical_action(active).target_text, 'green')
         self.assertEqual(active['concept_views'], ['palette'])
         self.assertEqual(active['entity_cue'], 'south')
+
+    def test_structurer_bisects_truncated_json_flags_unresolved_provenance_and_blocks_fact_lexical(self):
+        from dsh_bridge.nl_structurer import structure_completed_turns
+
+        turns = [
+            {'turn_id': 1, 'msg_id': 'm1', 'speaker_ref': 'Melanie', 'timestamp': '2023-05-08T13:56+00:00',
+             'user_text': 'I painted a lovely sunrise over the lake yesterday.', 'assistant_text': '', 'tool_outcomes': []},
+            {'turn_id': 2, 'msg_id': 'm2', 'speaker_ref': 'Melanie', 'timestamp': '2023-05-08T13:57+00:00',
+             'user_text': 'Okay thanks!', 'assistant_text': '', 'tool_outcomes': []},
+            {'turn_id': 3, 'msg_id': 'm3', 'speaker_ref': 'Marie', 'timestamp': '2023-05-08T13:58+00:00',
+             'user_text': 'Marie Curie was born in Warsaw.', 'assistant_text': '', 'tool_outcomes': []},
+            {'turn_id': 4, 'msg_id': 'm4', 'speaker_ref': 'Dev', 'timestamp': '',
+             'user_text': 'Set --brand-accent: #2563eb and remember yesterday note.', 'assistant_text': '', 'tool_outcomes': []},
+        ]
+        win_calls: list[int] = []
+
+        def fake_gen(_hdr, inp):
+            payload = json.loads(inp.user_text[inp.user_text.find('{'):])
+            if 'turns' in payload:
+                win_calls.append(len(payload['turns']))
+                if len(payload['turns']) > 2:
+                    # Simulate 4096-token truncation mid-window: must recursively bisect, never silently drop tail turns.
+                    return '{"items":[{"turn_id":1,"assertion":"Melanie painted yesterday"},{"assertion":"trunc'
+                out_items, empty_ids = [], []
+                for entry in payload['turns']:
+                    tid = entry['turn_id']
+                    if tid == 1:
+                        out_items.append({
+                            'turn_id': 1, 'assertion': 'Melanie created a sunrise artwork yesterday',
+                            'conflict_key': 'fact:melanie_artwork', 'canonical_value': 'sunrise artwork yesterday',
+                            'subject_id': 'Melanie', 'causal_kind': 'stated_event', 'epistemic_state': 'confirmed',
+                        })
+                    elif tid == 2:
+                        empty_ids.append(2)
+                    elif tid == 3:
+                        out_items.append({
+                            'turn_id': 3, 'assertion': 'Marie Curie was born in Warsaw',
+                            'conflict_key': 'fact:birthplace', 'canonical_value': 'Warsaw',
+                            'subject_id': 'Marie Curie', 'value_form': 'verbatim_symbol', 'epistemic_state': 'confirmed',
+                            'R': {'type': '充分条件', 'forward': True, 'backward': False,
+                                  'cause': 'biographical record', 'conclusion': 'Warsaw'},
+                        })
+                    elif tid == 4:
+                        out_items.append({
+                            'turn_id': 4, 'assertion': '--brand-accent: #2563eb',
+                            'conflict_key': 'css_var:--brand-accent', 'canonical_value': '#2563eb',
+                            'subject_id': 'pub-locomo-conv-26', 'entity_cue': 'pub-locomo-conv-26',
+                            'value_form': 'verbatim_symbol', 'epistemic_state': 'confirmed',
+                            'R': {'type': '充分条件', 'forward': True, 'backward': False,
+                                  'cause': 'theme spec', 'conclusion': '#2563eb'},
+                        })
+                        # Unresolved provenance: matches no turn_id, source_clause, or text in window.
+                        out_items.append({
+                            'assertion': 'Unattributed phantom claim', 'conflict_key': 'fact:phantom',
+                            'canonical_value': 'phantom_xyz', 'epistemic_state': 'confirmed',
+                            'R': {'type': '充分条件', 'forward': True, 'backward': False,
+                                  'cause': 'unknown', 'conclusion': 'phantom_xyz'},
+                        })
+                return json.dumps({'items': out_items, 'empty_turn_ids': empty_ids}, ensure_ascii=False)
+            return json.dumps({'items': []}, ensure_ascii=False)
+
+        ledger: list[dict] = []
+        events, _ = structure_completed_turns(
+            turns, workspace_id='pub-locomo-conv-26', generate_fn=fake_gen, span_ledger_out=ledger,
+        )
+        self.assertIn(4, win_calls)
+        self.assertIn(2, win_calls)
+        by_key = {e.tool_receipt['conflict_key']: e for e in events}
+        self.assertEqual(set(by_key), {'fact:melanie_artwork', 'fact:birthplace', 'css_var:--brand-accent', 'fact:phantom'})
+        # Paraphrased stated_event stays confirmed/verified with valid Stage-1 R and anchored relative date.
+        art = by_key['fact:melanie_artwork']
+        self.assertEqual(art.epistemic_state, 'confirmed')
+        self.assertTrue(art.tool_receipt['verified'])
+        self.assertEqual(art.structured_payload['causal_kind'], 'stated_event')
+        self.assertEqual(art.tool_receipt['R']['type'], '充分条件')
+        self.assertIn('2023-05-07', art.tool_receipt['assertion'])
+        self.assertTrue(art.structured_payload['calendar_ts_known'])
+        # Open-domain fact:* never enters lexical channel; css_var:* retains verbatim_symbol.
+        birth = by_key['fact:birthplace']
+        self.assertEqual(birth.value_form, 'causal_clause_graph')
+        self.assertEqual(birth.structured_payload['canonical_action']['target_text'], '')
+        css = by_key['css_var:--brand-accent']
+        self.assertEqual(css.value_form, 'verbatim_symbol')
+        self.assertEqual(css.structured_payload['canonical_action']['target_text'], '#2563eb')
+        self.assertEqual(css.subject_id, '当轮任务')
+        self.assertNotIn('pub-locomo', css.structured_payload['entity_cue'])
+        self.assertFalse(css.structured_payload['calendar_ts_known'])
+        # Unresolved provenance must not fall back to window[-1] ('m4').
+        phantom = by_key['fact:phantom']
+        self.assertEqual(phantom.structured_payload['provenance_status'], 'unresolved')
+        self.assertEqual(phantom.tool_receipt['provenance_status'], 'unresolved')
+        self.assertEqual(phantom.epistemic_state, 'candidate')
+        self.assertEqual(phantom.source_msg_id, '')
+        self.assertFalse(phantom.tool_receipt['verified'])
+        # SpanLedger covers every turn with explicit status.
+        self.assertEqual({row['turn_id']: row['status'] for row in ledger},
+                         {1: 'covered', 2: 'empty_verified', 3: 'covered', 4: 'covered'})
+
+        # Long single-turn block (>300 chars) with truncated salvaged JSON bisects once so tail fact survives.
+        long_text = ('Head record alpha = 101. ' + 'padding sentence. ' * 16 + '\n'
+                     + 'Tail record beta = 202. ' + 'trailing sentence. ' * 12)
+        long_calls = 0
+
+        def long_gen(_hdr, inp):
+            nonlocal long_calls
+            long_calls += 1
+            text = json.loads(inp.user_text[inp.user_text.find('{'):])['user_text']
+            if 'alpha = 101' in text and 'beta = 202' in text:
+                return ('{"items":[{"assertion":"alpha = 101","conflict_key":"fact:alpha","canonical_value":"101",'
+                        '"R":{"type":"充分条件","forward":true,"backward":false,"cause":"log","conclusion":"101"}},'
+                        '{"assertion":"beta trunc')
+            items = []
+            if 'alpha = 101' in text:
+                items.append({'assertion': 'alpha = 101', 'conflict_key': 'fact:alpha', 'canonical_value': '101',
+                              'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 's', 'conclusion': '101'}})
+            if 'beta = 202' in text:
+                items.append({'assertion': 'beta = 202', 'conflict_key': 'fact:beta', 'canonical_value': '202',
+                              'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': 's', 'conclusion': '202'}})
+            return json.dumps({'items': items}, ensure_ascii=False)
+
+        long_events, _ = structure_completed_turns(
+            [{'turn_id': 9, 'msg_id': 'm9', 'timestamp': '2026-12-01', 'user_text': long_text,
+              'assistant_text': '', 'tool_outcomes': []}],
+            workspace_id='ws-long', generate_fn=long_gen,
+        )
+        self.assertEqual(long_calls, 3)
+        self.assertEqual({e.tool_receipt['conflict_key'] for e in long_events}, {'fact:alpha', 'fact:beta'})
+
+        # Multi-turn micro-windowing caps at <= 8 turns and records fallback_degraded on unparseable single turns.
+        nine_turns = [{'turn_id': i, 'msg_id': f'n{i}', 'timestamp': '2026-12-01', 'user_text': f'Note {i}.',
+                       'assistant_text': '', 'tool_outcomes': []} for i in range(1, 10)]
+        nine_sizes, deg_ledger = [], []
+        structure_completed_turns(
+            nine_turns, workspace_id='ws-cap',
+            generate_fn=lambda _h, inp: (
+                nine_sizes.append(len(json.loads(inp.user_text[inp.user_text.find('{'):]).get('turns', [1])))
+                or '{"items":[]}'
+            ),
+        )
+        self.assertEqual(nine_sizes, [8, 1])
+        structure_completed_turns(
+            [nine_turns[0]], workspace_id='ws-deg', generate_fn=lambda *_: 'bad{{{', span_ledger_out=deg_ledger,
+        )
+        self.assertEqual(deg_ledger[0]['status'], 'fallback_degraded')
+
+    def test_dual_atoms_sharing_event_id_and_partial_revision_with_clean_render(self):
+        from dsh_bridge.nl_structurer import structure_completed_turns
+        from .state_engine import render_clean_atom, step_update_batch
+
+        turns_1 = [{
+            'turn_id': 1, 'msg_id': 'msg-dual', 'event_id': 'evt-dual', 'timestamp': '2026-12-01',
+            'user_text': '甲组工作上限 6 小时；乙组工作上限 9 小时。', 'assistant_text': '', 'tool_outcomes': [],
+        }]
+
+        def dual_gen(_hdr, inp):
+            text = json.loads(inp.user_text[inp.user_text.find('{'):])['user_text']
+            if '6 小时' in text:
+                return json.dumps({'items': [
+                    {'assertion': '甲组工作上限 6 小时', 'subject_id': '甲组', 'conflict_key': 'fact:hours',
+                     'canonical_value': '6', 'event_kind': 'establish', 'epistemic_state': 'confirmed',
+                     'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': '排班规范', 'conclusion': '6 小时'}},
+                    {'assertion': '乙组工作上限 9 小时', 'subject_id': '乙组', 'conflict_key': 'fact:hours',
+                     'canonical_value': '9', 'event_kind': 'establish', 'epistemic_state': 'confirmed',
+                     'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': '排班规范', 'conclusion': '9 小时'}},
+                ]}, ensure_ascii=False)
+            return json.dumps({'items': [
+                {'assertion': '乙组工作上限改为 12 小时', 'subject_id': '乙组', 'conflict_key': 'fact:hours',
+                 'canonical_value': '12', 'event_kind': 'replace', 'revises_ids': ['evt-dual'],
+                 'epistemic_state': 'confirmed',
+                 'R': {'type': '充分条件', 'forward': True, 'backward': False, 'cause': '排班修订', 'conclusion': '12 小时'}},
+            ]}, ensure_ascii=False)
+
+        e1, _ = structure_completed_turns(turns_1, workspace_id='ws-dual', generate_fn=dual_gen)
+        state = step_update_batch(None, e1, {}, list)
+        self.assertEqual(len(state.unit_metas), 2)
+        self.assertEqual(len({u['unit_id'] for u in state.unit_metas}), 2)
+        self.assertEqual({(u['subject_id'], u['canonical_value']) for u in state.unit_metas if u['unit_id'] in state.exec_valid_ids},
+                         {('甲组', '6'), ('乙组', '9')})
+        # Replaying the exact same dual-atom message remains idempotent.
+        replayed = step_update_batch(state, e1, {}, list)
+        self.assertEqual(len(replayed.unit_metas), 2)
+        # Revising only Atom B (sharing event_id / source_msg_id with Atom A) leaves Atom A valid.
+        turns_2 = [{
+            'turn_id': 2, 'msg_id': 'msg-dual-rev', 'event_id': 'evt-dual-rev', 'timestamp': '2026-12-02',
+            'user_text': '乙组工作上限改为 12 小时。', 'assistant_text': '', 'tool_outcomes': [],
+        }]
+        e2, _ = structure_completed_turns(turns_2, workspace_id='ws-dual', generate_fn=dual_gen)
+        state2 = step_update_batch(state, e2, {}, list)
+        active = {(u['subject_id'], u['canonical_value']) for u in state2.unit_metas if u['unit_id'] in state2.exec_valid_ids}
+        self.assertEqual(active, {('甲组', '6'), ('乙组', '12')})
+        # Clean atom renderer outputs concise single-line text without bureaucratic render() headers.
+        for unit in state2.unit_metas:
+            clean = unit['clean_rendered_text']
+            self.assertNotIn('\n', clean)
+            self.assertNotIn('原文：', clean)
+            self.assertNotIn('系统分析', clean)
+            self.assertIn(unit['subject_id'], clean)
+        undated_clean = render_clean_atom({
+            'subject_id': 'Melanie', 'attribute': 'fact:city', 'claim_text': 'Melanie lives in Austin',
+            't_fact': '2026-12-04T00:00:00+00:00', 'calendar_ts_known': False,
+        })
+        self.assertNotIn('2026-12-04', undated_clean)
+        self.assertEqual(undated_clean, 'Melanie: Melanie lives in Austin')
+        for machine_slot in ('slot_1_1', 'css_var:--accent', 'const:MAX_N', 'dom_id:#app',
+                             'persona:tone', 'taboo:ban', 'format:order', 'constraint:cap',
+                             'layout:grid', 'interaction:click', 'target_file', 'offline_policy', 'dom_structure'):
+            self.assertEqual(
+                render_clean_atom({'attribute': machine_slot, 'claim_text': 'clean claim'}),
+                'clean claim',
+            )
+
+    def test_bitemporal_resolve_omega_half_open_expiry_and_permanent_replace(self):
+        from slot.data import build_omega_ledger
+        from .state_engine import step_update_batch
+
+        def make_ev(turn_id, t_fact, t_ingest, value, *, event_kind, event_id, revises_ids=(), valid_to=''):
+            receipt = {
+                'exit_code': 0, 'verified': True, 'assertion': f'limit {value}', 'conflict_key': 'limit',
+                'canonical_value': value, 't_ingest': t_ingest, 'event_id': event_id,
+                'event_kind': event_kind, 'valid_to': valid_to, 'revises_ids': list(revises_ids),
+                'scopes': [{'type': '使用企业', 'value': 'A', 'w': 0.9}],
+                'R': {'type': '充分条件', 'forward': True, 'backward': False,
+                      'cause': 'policy', 'conclusion': f'limit {value}'},
+            }
+            return RollingTurnEvent(turn_id, t_fact, f'limit {value}', '', receipt,
+                                    epistemic_state='confirmed', event_kind=event_kind, valid_to=valid_to)
+
+        v1 = make_ev(1, '2026-12-01', '2026-12-01', '6', event_kind='establish', event_id='v1')
+        v2 = make_ev(2, '2026-12-02', '2026-12-03', '9', event_kind='replace', event_id='v2', revises_ids=['v1'])
+        v3_temp = make_ev(3, '2026-12-05', '2026-12-05', '4', event_kind='temp_override', event_id='v3',
+                          revises_ids=['v2'], valid_to='2026-12-07')
+        v4_perm = make_ev(4, '2026-12-08', '2026-12-08', '12', event_kind='replace', event_id='v4',
+                          revises_ids=['v2'], valid_to='2026-12-10')
+        state = step_update_batch(None, [v1, v2, v3_temp, v4_perm], {}, list)
+
+        def active_vals(valid_at, known_at=None):
+            view = state.resolve_omega(valid_at=valid_at, known_at=known_at)
+            return [u['canonical_value'] for u, ok in zip(state.unit_metas, view.exec_valid_mask, strict=True) if ok]
+
+        # Bitemporal retroactive correction: Dec 2 known Dec 2 -> '6'; Dec 2 known Dec 4 -> '9'.
+        self.assertEqual(active_vals('2026-12-02', '2026-12-02'), ['6'])
+        self.assertEqual(active_vals('2026-12-02', '2026-12-04'), ['9'])
+        # temp_override active inside [Dec 5, Dec 7), expires immediately at exact boundary Dec 7 restoring '9'.
+        self.assertEqual(active_vals('2026-12-06', '2026-12-12'), ['4'])
+        self.assertEqual(active_vals('2026-12-07', '2026-12-12'), ['9'])
+        # Permanent replace with valid_to active inside [Dec 8, Dec 10), expires at Dec 10 WITHOUT resurrecting '9'.
+        self.assertEqual(active_vals('2026-12-09', '2026-12-12'), ['12'])
+        self.assertEqual(active_vals('2026-12-10', '2026-12-12'), [])
+        self.assertEqual(active_vals('2026-12-12', '2026-12-12'), [])
+
+        # Exact ISO instant boundary expires, coarse-vs-fine overlap stays distinct, unresolved revises tracked.
+        u_base = {'unit_id': 'b', 'claim_text': 'b', 'conflict_key': ('s', 'k'), 'current': '现行',
+                  't_fact': '2026-12-05T00:00:00+00:00', 't_ingest': '2026-12-05T00:00:00+00:00',
+                  'scopes': {'a': 1.0}, 'max_scope_weight': 1.0, 'event_kind': 'establish', 'epistemic_state': 'confirmed'}
+        u_iso = dict(u_base, unit_id='o', event_kind='temp_override', revises_ids=['b'],
+                     valid_to='2026-12-07T00:00:00+00:00', claim_text='o')
+        self.assertEqual(build_omega_ledger([u_base, u_iso], '2026-12-07T00:00:00+00:00').exec_valid_mask, (True, False))
+        u_coarse = dict(u_base, unit_id='c', event_kind='temp_override', revises_ids=['b'],
+                        valid_to='2026-12-07', claim_text='c')
+        self.assertEqual(build_omega_ledger([u_base, u_coarse], '2026-12-07T12:00:00+00:00').exec_valid_mask, (False, True))
+        u_missing = dict(u_base, unit_id='m', event_kind='replace', revises_ids=['no-such-id'], claim_text='m')
+        view_missing = build_omega_ledger([u_base, u_missing], '2026-12-06')
+        self.assertEqual(view_missing.unresolved_revises, {1: ('no-such-id',)})
 
 
 def _full_space_params(width):
@@ -661,7 +1767,11 @@ class RouteContract(unittest.TestCase):
                                              locked_uid='b', hedged_uids=('a', 'b'))
         self.assertIsNone(lock)
         self.assertIsNone(tentative_lock)
-        torch.testing.assert_close(tentative - quiet, 2 * self.x.square().mean().sqrt() * hedge_dirs[-1:].expand_as(quiet))
+        rms = self.x.square().mean().sqrt()
+        max_norm = (len(h) ** 0.5) * spec.uass_cap * rms * max(1.0, float(self.geometry.down_proj_rms.get(35, 1.0)))
+        self.assertFalse(torch.allclose(tentative, quiet))
+        torch.testing.assert_close(tentative.float().norm(), max_norm.float())
+        self.assertGreater(float((tentative.float() * hedge_dirs[-1]).sum()), float((quiet.float() * hedge_dirs[-1]).sum()))
         both, _, _ = step(34, params)
         only_head, _, _ = compute_layer_delta_step(34, self.x, {'a': 1.}, units, PrefixCursorState({}),
                                                    gate_params=params, **kwargs)
@@ -1037,7 +2147,8 @@ class Plan75QualitativeRollingTests(unittest.TestCase):
         clutter = [dict(core, unit_id=str(i), rendered_text='chat', claim_text='chat') for i in range(500)]
         self.assertEqual(peak, recall(compile_bank([core, *clutter]), hidden[:1]))
         self.assertEqual(peak, recall(bank, torch.cat((hidden[1:2].expand(4000, -1), hidden[:1].expand(16, -1)))))
-        self.assertGreater(peak[1], core['weight'])
+        self.assertAlmostEqual(peak[1], core['weight'])
+        self.assertGreater(peak[1], 0.0)
         gate = ECGate(GateCalibrationConfig(alpha=0.05))
         gate.fit_base(hidden, torch.zeros(4), provider_params=_full_space_params(4))
         self.assertEqual(gate.calibrate_conformal(null, bank).gamma_by_uid['core'], float('inf'))
@@ -1319,6 +2430,17 @@ class SandboxArenaContract(unittest.TestCase):
         load.assert_called_once_with('local-w18', 'local-model', d2l_repo_dir='local-d2l')
         self.assertEqual(arena.call_args.kwargs['d2l_repo_dir'], 'local-d2l')
 
+    def test_bridge_h_cli_shares_the_checkpoint_base_with_the_adapter(self):
+        argv = ['arena', 'run', '--arms', 'Bridge-H', '--out-dir', 'unused', '--model-dir', 'local-model',
+                '--hyper-artifact-path', __file__, '--d2l-ckpt-path', 'local-head', '--d2l-repo-dir', 'local-d2l']
+        with patch('sys.argv', argv), patch('slot.d2l_run.load_d2l_compiler') as load, \
+             patch('torch.cuda.is_available', return_value=False), \
+             patch('rolling.agent_arena.QwenRollingAdapter') as adapter, patch('rolling.agent_arena.RollingArena') as arena:
+            main()
+        load.assert_called_once_with('local-head', 'local-model', d2l_repo_dir='local-d2l', expected_base_sha256='')
+        self.assertEqual(adapter.call_args.args[:2], (load.return_value.base_model, load.return_value.tokenizer))
+        self.assertIs(arena.call_args.kwargs['d2l_compiler'], load.return_value)
+
     def test_ten_arms_share_one_gate_and_resume_prediction_receipts(self):
         torch.manual_seed(59)
         adapter = QwenRollingAdapter(TinyQwen(), TinyTokenizer(), BaseAdapterConfig('cpu-test'))
@@ -1326,7 +2448,9 @@ class SandboxArenaContract(unittest.TestCase):
         bge.encode_query.side_effect = lambda _model, _tokenizer, text: SimpleNamespace(
             dense=torch.tensor([1.0, float(len(text) % 3)]))
         compiler = lambda _: {35: (torch.ones(1, 128) * 0.01, torch.ones(1, 64) * 0.01)}
-        config = ArenaRunConfig(ARMS, suites=('rolling_d1',), max_workers=1, compact_token_budget=32,
+        legacy_arms = tuple(arm for arm in ARMS if arm != 'Bridge-H')
+        legacy_bridges = set(BRIDGE_ARMS) - {'Bridge-H'}
+        config = ArenaRunConfig(legacy_arms, suites=('rolling_d1',), max_workers=1, compact_token_budget=32,
                                 max_new_tokens=1, compact_summary_tokens=4)
         with self.assertRaisesRegex(ValueError, 'deterministic max_workers=1'):
             RollingArena(replace(config, max_workers=2), adapter)
@@ -1355,18 +2479,18 @@ class SandboxArenaContract(unittest.TestCase):
         with (directory / 'Bridge-D' / 'predictions.jsonl').open('a') as handle:
             handle.write('{"id":')
         self.assertEqual(summary, arena.run(directory, resume=True))
-        self.assertEqual(set(summary['efficiency_curves']), set(ARMS))
-        self.assertEqual(set(summary['zero_history_injection_audit']), set(BRIDGE_ARMS))
+        self.assertEqual(set(summary['efficiency_curves']), set(legacy_arms))
+        self.assertEqual(set(summary['zero_history_injection_audit']), legacy_bridges)
         self.assertTrue(summary['diagnostic_gate_metrics']['Bridge-D']['gamma_in'])
         self.assertTrue(summary['ranking_blocked'])
         gauge_path = directory / 'gauge_predictions.json'
         gauge = json.loads(gauge_path.read_text())
-        probe_arms = {*BRIDGE_ARMS, 'Base-SingleTurn', 'Agent-T4-Full', 'Arm-4c'}
+        probe_arms = {*legacy_bridges, 'Base-SingleTurn', 'Agent-T4-Full', 'Arm-4c'}
         self.assertEqual(Counter(row['arm'] for row in gauge['rows']), {arm: 10 for arm in probe_arms})
         self.assertTrue(all(row['injected_rolling_history_chars'] == 0 for row in gauge['rows']
                             if row['arm'] in BRIDGE_ARMS))
-        self.assertEqual(set(summary['write_probe_by_arm']), {*BRIDGE_ARMS, 'Base-SingleTurn'})
-        for arm in ARMS:
+        self.assertEqual(set(summary['write_probe_by_arm']), {*legacy_bridges, 'Base-SingleTurn'})
+        for arm in legacy_arms:
             path = directory / arm / 'predictions.jsonl'
             rows = [json.loads(line) for line in path.read_text().splitlines()]
             self.assertEqual(len(rows), 3)
@@ -1853,9 +2977,2468 @@ class PhysicsAndMergeContract(unittest.TestCase):
         row = json.loads(path.read_text())
         row['injected_rolling_history_chars'] = 12
         path.write_text(json.dumps(row) + '\n')
-        with self.assertRaisesRegex(RuntimeError, 'history was injected'):
+        with self.assertRaisesRegex(ValueError if False else RuntimeError, 'history was injected'):
             merge_shards((reference,), out)
         self.assertFalse(out.exists())
+
+
+class Plan0111DualTrackContractTests(unittest.TestCase):
+    def test_session_aligned_ingest_tags_shared_image_and_assistant_and_cuts_sessions(self):
+        from types import SimpleNamespace
+        import re
+        from rolling.context_stream import ContextSlotPool, ingest_context_turns
+        from rolling.hyper_bridge import SlotMeta, SlotRecord
+
+        class _FastTok:
+            is_fast = True
+            def __call__(self, text, **kw):
+                parts = list(re.finditer(r'\S+', text))
+                return dict(
+                    input_ids=[i + 1 for i in range(len(parts))],
+                    offset_mapping=[(m.start(), m.end()) for m in parts],
+                )
+            def decode(self, ids, **kw):
+                return ' '.join(f't{i}' for i in ids)
+
+        class _CleanAdapter:
+            device = torch.device('cpu')
+            tokenizer = _FastTok()
+            @staticmethod
+            def model(input_ids, **kw):
+                t_len = input_ids.shape[1]
+                return SimpleNamespace(hidden_states=tuple(torch.ones(1, t_len, 16) for _ in range(12)))
+
+        seen_metas: list[SlotMeta] = []
+        z8 = torch.empty(0, dtype=torch.int8)
+        zf = torch.empty(0, dtype=torch.float32)
+
+        def _enc(taps, meta: SlotMeta):
+            seen_metas.append(meta)
+            return SlotRecord(meta, torch.ones(4, 8), torch.zeros(64), z8, z8, zf, zf, zf)
+
+        turns = [
+            dict(msg_id='m1', turn_id=1, timestamp='2026-05-08', speaker_ref='Caroline',
+                 user_text='[shared image: four clay dinosaurs]', assistant_text='Nice sculpture!'),
+            dict(msg_id='m2', turn_id=2, timestamp='2026-05-08', speaker_ref='Melanie',
+                 user_text='Thanks Caroline, we camped by the lake.', assistant_text=''),
+            dict(msg_id='m3', turn_id=3, timestamp='2026-07-15', speaker_ref='Melanie',
+                 user_text='Second summer trip camping in the mountains.', assistant_text=''),
+        ]
+        pool, near, _ = ingest_context_turns(
+            turns, _CleanAdapter(), ContextSlotPool(), near_budget_tokens=0, encode_fn=_enc,
+            chunk_tokens=120, tail_overlap_tokens=16, tap_layers=(8,), session_aligned=True,
+        )
+        self.assertEqual(near, ())
+        self.assertEqual(len(pool.slots), 2)
+        self.assertIn('[2026-05-08] Caroline: [shared image: four clay dinosaurs]', seen_metas[0].claim_text)
+        self.assertIn('[2026-05-08] assistant: Nice sculpture!', seen_metas[0].claim_text)
+        self.assertNotIn('2026-07-15', seen_metas[0].claim_text)
+        self.assertIn('[2026-07-15] Melanie: Second summer trip', seen_metas[1].claim_text)
+        self.assertNotIn('2026-05-08', seen_metas[1].claim_text)
+
+    def test_d2l_multi_slot_uass_spectral_clamp_and_distinct_session_heads(self):
+        from torch.nn import functional as F
+        from rolling.hyper_bridge import (
+            DualTrackBankView, HyperBridgeNet, ProviderHyperArtifact, SlotMeta, SlotRecord, prepare_active_slots,
+        )
+
+        torch.manual_seed(111)
+        net = HyperBridgeNet(16, 24, n_layers=12, tap_layers=(2, 5, 8), hook_layers=(6, 11),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=4)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+            net.lex_weight.fill_(3.0)
+        art = ProviderHyperArtifact(net)
+        a_base = F.normalize(torch.randn(1, 4, 24), dim=-1).repeat(2, 1, 1).to(torch.bfloat16)
+        b_base = F.normalize(torch.randn(1, 4, 16), dim=-1).repeat(2, 1, 1).to(torch.bfloat16)
+        z8 = torch.empty(0, dtype=torch.int8)
+        zf = torch.empty(0, dtype=torch.float32)
+
+        slots = []
+        for idx, place in enumerate(('Ferncliff Ridge', 'Mirror Fjord', 'Aspen Hollow')):
+            meta = SlotMeta(f's{idx}', 'ctx_stream', f'm{idx}', idx + 1, idx + 1, (0, 20), idx,
+                            subject_id='Tessa', conflict_slot='camping_trip',
+                            claim_text=f'[2026-0{idx + 4}-10] Tessa: We camped at {place}.')
+            slots.append(SlotRecord(meta, torch.ones(4, 8), torch.zeros(64), z8, z8, zf, zf, zf,
+                                    d2l_a_bf16=a_base.clone(), d2l_b_bf16=b_base.clone()))
+
+        view = DualTrackBankView(tuple(slots), {}, {}, {}, -1)
+        read_state = net.forward_read(torch.ones(16), view, query_text='Where has Tessa camped on her camping trip?')
+        delta_fn, chosen_ids = prepare_active_slots(read_state, art, device=torch.device('cpu'), max_active=4)
+        self.assertGreaterEqual(len(chosen_ids), 2)
+
+        single_view = DualTrackBankView((slots[0],), {}, {}, {}, -1)
+        single_read = net.forward_read(torch.ones(16), single_view, query_text='Where has Tessa camped?')
+        single_fn, _ = prepare_active_slots(single_read, art, device=torch.device('cpu'), max_active=4)
+        eye_x = torch.eye(24)
+        single_spec = float(torch.linalg.matrix_norm(single_fn(6, eye_x).float(), ord=2))
+        multi_spec = float(torch.linalg.matrix_norm(delta_fn(6, eye_x).float(), ord=2))
+        self.assertLessEqual(multi_spec, 1.06 * single_spec)
+
+    def test_plan0119_six_head_orthogonal_comp_gain_and_uass_retention(self):
+        from torch.nn import functional as F
+        from rolling.hyper_bridge import (
+            DualTrackBankView, HyperBridgeNet, ProviderHyperArtifact, SlotMeta, SlotRecord, prepare_active_slots,
+        )
+        from rolling.hyper_train import build_router_action_episodes
+
+        torch.manual_seed(119)
+        net = HyperBridgeNet(24, 24, n_layers=12, tap_layers=(2, 5, 8), hook_layers=(6, 11),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=6)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+            net.lex_weight.fill_(4.0)
+            net.head_budget.bias.copy_(torch.tensor([0.50, 0.10, 0.10, 0.10, 0.10, 0.10]).log())
+        art = ProviderHyperArtifact(net)
+        z8, zf = torch.empty(0, dtype=torch.int8), torch.empty(0, dtype=torch.float32)
+
+        def _orth_slot(idx: int, claim: str, slot_id: str, session_key: str) -> SlotRecord:
+            a = torch.zeros(2, 1, 24, dtype=torch.bfloat16)
+            b = torch.zeros(2, 1, 24, dtype=torch.bfloat16)
+            if idx < 6:
+                a[:, 0, idx * 4:(idx + 1) * 4] = 1.0
+                b[:, 0, idx * 4:(idx + 1) * 4] = 2.0
+            meta = SlotMeta(slot_id, 'ctx_stream', f'm{idx}', idx + 1, idx + 1, (0, len(claim)), idx,
+                            claim_text=claim, session_key=session_key)
+            return SlotRecord(meta, torch.ones(4, 8), torch.zeros(64), z8, z8, zf, zf, zf,
+                              d2l_a_bf16=a, d2l_b_bf16=b)
+
+        slots = [
+            _orth_slot(0, '[2026-03-01] Tessa: Painted a lantern along the ridge trail.', 's0', '2026-03-01'),
+            *(_orth_slot(i, f'[2026-0{i + 3}-01] Tessa: Carried a lantern map on ridge trail {i}' + (' pad' * (2 * i)) + '.',
+                         f's{i}', f'2026-0{i + 3}-01')
+              for i in range(1, 6)),
+            _orth_slot(6, '[2026-09-01] Gavin: Painted a lantern along the ridge trail.', 's_cross', '2026-09-01'),
+            *(_orth_slot(7 + j, f'[2026-10-0{j + 1}] Gavin: Walked the ridge trail after baking bread batch {j}.', f'bg{j}', f'2026-10-0{j + 1}')
+              for j in range(6)),
+        ]
+        view = DualTrackBankView(tuple(slots), {}, {}, {}, -1)
+        read_state = net.forward_read(torch.ones(24), view, query_text='Tessa lantern trail')
+        self.assertNotIn('s_cross', read_state['coarse_candidates'])
+        delta_fn, chosen_ids = prepare_active_slots(read_state, art, device=torch.device('cpu'))
+        self.assertLessEqual(len(chosen_ids), 2)
+        expected_ids = set(chosen_ids)
+        list_read = net.forward_read(torch.ones(24), view, query_text='Tessa lantern and trail')
+        _, list_ids = prepare_active_slots(list_read, art, device=torch.device('cpu'))
+        self.assertGreater(len(list_ids), 2)
+        for sid in chosen_ids:
+            i = int(sid[1:])
+            probe = torch.zeros(1, 1, 24)
+            probe[0, 0, i * 4:(i + 1) * 4] = 1.0
+            out = delta_fn(6, probe).float()
+            # Top slot has gain == 1.0 (~8.0); secondary distinct-session slots scale smoothly by sqrt(w / w_top) (> 4.0)
+            self.assertGreater(float(out[0, 0, i * 4]), 7.0 if sid == chosen_ids[0] else 4.0)
+
+        a_shared = F.normalize(torch.randn(1, 4, 24), dim=-1).repeat(2, 1, 1).to(torch.bfloat16)
+        b_shared = F.normalize(torch.randn(1, 4, 24), dim=-1).repeat(2, 1, 1).to(torch.bfloat16)
+        aligned_slots = [replace(s, d2l_a_bf16=a_shared.clone(), d2l_b_bf16=b_shared.clone()) for s in slots]
+        aligned_read = net.forward_read(torch.ones(24), DualTrackBankView(tuple(aligned_slots), {}, {}, {}, -1),
+                                        query_text='Tessa lantern trail')
+        multi_fn, aligned_ids = prepare_active_slots(aligned_read, art, device=torch.device('cpu'))
+        self.assertEqual(set(aligned_ids), expected_ids)
+        single_read = net.forward_read(torch.ones(24), DualTrackBankView((aligned_slots[0],), {}, {}, {}, -1),
+                                       query_text='Tessa lantern trail')
+        single_fn, _ = prepare_active_slots(single_read, art, device=torch.device('cpu'))
+        eye_x = torch.eye(24)
+        single_spec = float(torch.linalg.matrix_norm(single_fn(6, eye_x).float(), ord=2))
+        multi_spec = float(torch.linalg.matrix_norm(multi_fn(6, eye_x).float(), ord=2))
+        self.assertLessEqual(multi_spec, 1.06 * single_spec)
+
+        eps = build_router_action_episodes(repeats=1, seed=97)
+        poss = [e for e in eps if e.action == 'SEARCH' and e.match_rule == 'normalized' and "'s " in e.phrase]
+        self.assertGreaterEqual(len(poss), 3)
+        self.assertTrue(all(e.phrase in e.question and 'Current Date:' not in e.phrase for e in poss))
+
+
+class Plan0112EquivariantContractTests(unittest.TestCase):
+    def test_cached_27b_checkpoint_cannot_bypass_the_dev_canary(self):
+        import runpy
+        import sys
+        root = Path(__file__).resolve().parents[1]
+        entry = root / 'scripts/run_stage2_27b_hypernet_eval.py'
+        with patch.object(sys, 'path', sys.path.copy()):
+            run = runpy.run_path(str(entry))['main']
+        work = Path(mkdtemp(dir=root))
+        self.addCleanup(_move_to_trash, work)
+        (work / 'node_modules/.bin').mkdir(parents=True)
+        (work / 'node_modules/.bin/dsh').touch()
+        ckpt = work / 'hyper_train'
+        ckpt.mkdir()
+        (ckpt / 'hyper_artifact.pt').touch()
+        manifest = ckpt / 'hyper_train_manifest.json'
+        args = ['--model-dir', str(work), '--assets-dir', str(work), '--pubdata-dir', str(work),
+                '--out-root', str(work), '--ckpt-dir', str(ckpt), '--allow-small-gpu']
+        with patch.dict('os.environ', DSH_RUNTIME_DIR=str(work)):
+            manifest.write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'held-out validation'):
+                run(args)
+            manifest.write_text(json.dumps(dict(selection_split='val', post_router_dev_pairs={
+                'CF_PairAcc': 14 / 16, 'free_CF_PairAcc': 11 / 16})))
+            self.assertEqual(run(args), 3)
+        diagnostic = json.loads((work / 'canary_abort_diagnostic.json').read_text())
+        self.assertEqual(diagnostic['free_CF_PairAcc'], 11 / 16)
+        self.assertFalse((work / 'eval_run').exists())
+
+    def test_space_invariant_extractor_salience_gated_ar_and_causal_span_mask(self):
+        from types import SimpleNamespace
+        import re
+        from torch.nn import functional as F
+        from rolling import ModelGeometry
+        from rolling.hyper_bridge import HyperBridgeNet, SlotMeta
+        from rolling.hyper_train import FORBIDDEN_B8_AND_BENCH_LEXEMES, _chunk_truth_span_mask, assert_training_isolation
+
+        for banned in ('02:30', '14:00', 'TLS_AES_256_GCM_SHA384', 'LEZG', '31.5%', '全氟醚'):
+            self.assertIn(banned, FORBIDDEN_B8_AND_BENCH_LEXEMES)
+            with self.assertRaises(RuntimeError):
+                assert_training_isolation(f'synthetic {banned}')
+
+        class _BpeSpaceTok:
+            is_fast = True
+            vocab = {'13:17': 0, 'is': 1, ' eu': 2, 'eu': 3, '-central': 4, '-1': 5,
+                     '印刷机': 6, '已升级双通道青墨喷头': 7, '，因此无纺布袋': 8, '可直接承印特种色': 9, '。': 10,
+                     ' Parquet': 11, 'Par': 12, 'quet': 13, ' ': 14, 'Wednesday': 15}
+            inv = {v: k for k, v in vocab.items()}
+
+            def encode(self, text, **kw):
+                out = []
+                i = 0
+                keys = sorted(self.vocab, key=len, reverse=True)
+                while i < len(text):
+                    hit = next((k for k in keys if text.startswith(k, i)), None)
+                    if hit is None:
+                        i += 1
+                        continue
+                    out.append(self.vocab[hit])
+                    i += len(hit)
+                return out or [1]
+
+            def decode(self, ids, **kw):
+                return ''.join(self.inv.get(int(t), '') for t in ids)
+
+            def __call__(self, text, **kw):
+                ids, offs, i = [], [], 0
+                keys = sorted(self.vocab, key=len, reverse=True)
+                while i < len(text):
+                    hit = next((k for k in keys if text.startswith(k, i)), None)
+                    if hit is None:
+                        i += 1
+                        continue
+                    ids.append(self.vocab[hit])
+                    offs.append((i, i + len(hit)))
+                    i += len(hit)
+                return dict(input_ids=ids, offset_mapping=offs)
+
+        tok = _BpeSpaceTok()
+        c_txt = '印刷机已升级双通道青墨喷头，因此无纺布袋可直接承印特种色。'
+        smask, bmask, *_ = _chunk_truth_span_mask(tok, c_txt, '可以，因为已升级双通道青墨喷头，可直接承印特种色', 5, True)
+        self.assertGreaterEqual(float(smask.sum()), 2.0)
+        self.assertGreaterEqual(float(bmask.sum()), 1.0)
+        # Interior whitespace inside multi-word span must stay 1.0 (never zero-holed); onset token only gets begin_mask=1
+        wmask, wbmask, *_ = _chunk_truth_span_mask(tok, 'is Wednesday 13:17。', 'Wednesday 13:17', 6, True)
+        self.assertEqual(wmask.tolist()[2:5], [1.0, 1.0, 1.0])
+        self.assertEqual(wbmask.tolist()[2:5], [1.0, 0.0, 0.0])
+
+        emb = torch.nn.Embedding(20, 16)
+        head = torch.nn.Linear(16, 20, bias=False)
+        with torch.no_grad():
+            torch.nn.init.orthogonal_(head.weight)
+        blk = torch.nn.Module()
+        blk.mlp = torch.nn.Module()
+        blk.mlp.down_proj = torch.nn.Linear(24, 16, bias=False)
+        mdl = torch.nn.Module()
+        mdl.model = torch.nn.Module()
+        mdl.model.layers = torch.nn.ModuleList([blk])
+        mdl.model.norm = torch.nn.RMSNorm(16)
+        mdl.get_input_embeddings = lambda: emb
+        mdl.get_output_embeddings = lambda: head
+        mdl.forward = lambda input_ids, **kw: SimpleNamespace(
+            logits=head(mdl.model.norm(blk.mlp.down_proj(torch.ones(1, input_ids.shape[1], 24))))
+        )
+        geom = ModelGeometry.from_model(mdl, mdl.model, (0,), 'qwen3')
+        ext = geom.make_equivariant_extractor(mdl, tok, 0)
+        e_tok, dp_top = ext('is eu-central-1', 4)
+        self.assertEqual(e_tok.shape, (4, 16))
+        self.assertEqual(dp_top.shape, (4, 24))
+        u_eu_nospace = F.normalize(head.weight.detach()[3].float(), dim=-1)
+        u_eu_space = F.normalize(head.weight.detach()[2].float(), dim=-1)
+        self.assertGreater(float(F.cosine_similarity(e_tok[1], u_eu_nospace, dim=0)),
+                           float(F.cosine_similarity(u_eu_space, u_eu_nospace, dim=0)) + 0.15)
+        # Multi-subword space-prefixed word (' Parquet' -> ['Par', 'quet'], len(ns)==2) aligns onset subword 'Par'
+        e_pq, _ = ext('is Parquet', 2)
+        u_par_nospace = F.normalize(head.weight.detach()[12].float(), dim=-1)
+        u_pq_space = F.normalize(head.weight.detach()[11].float(), dim=-1)
+        self.assertGreater(float(F.cosine_similarity(e_pq[1], u_par_nospace, dim=0)),
+                           float(F.cosine_similarity(u_pq_space, u_par_nospace, dim=0)) + 0.15)
+
+        from rolling.hyper_train import training_objective
+        lg = torch.tensor([[1.0, 2.5, 0.2]], requires_grad=True)
+        tot_g, terms_g = training_objective(
+            lg, torch.tensor([0]),
+            (torch.tensor([[0, 1]]), torch.log(torch.tensor([[0.7, 0.3]])), torch.tensor([0.0])),
+            dict(action=torch.zeros(5)), dict(action=0, read_target=None, coarse_positive=(),
+                                              override=torch.tensor([-1]), span=None),
+        )
+        self.assertIn('greedy', terms_g)
+        self.assertGreater(float(terms_g['greedy'].detach()), 2.5)
+        tot_g.backward()
+        self.assertTrue(torch.isfinite(lg.grad).all())
+
+        net = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2)
+        with torch.no_grad():
+            net.next_salience.weight.zero_()
+            net.next_salience.bias.fill_(-12.0)
+        taps = {1: torch.randn(4, 16), 3: torch.randn(4, 16)}
+        meta = SlotMeta('eq0', 'ctx_stream', 'm0', 1, 1, (0, 15), 0, claim_text='is eu-central-1')
+        enc_bg = net.encode_chunk_equivariant(taps, meta, e_tok, dp_top)
+        self.assertLess(float(enc_bg['ar_keys'].detach().norm(dim=-1).max()), 1e-2)
+        self.assertIn('s_begin', enc_bg)
+        with torch.no_grad():
+            net.next_salience.bias.fill_(12.0)
+        enc_fg = net.encode_chunk_equivariant(taps, meta, e_tok, dp_top)
+        self.assertGreater(float(enc_fg['ar_keys'].detach().norm(dim=-1).min()), 0.99)
+        # Clean END_SPAN zero-injection release: mid-span continues, span-end releases to exact zero (no dead e_eos push)
+        e_rep = torch.zeros_like(e_tok)
+        e_rep[:] = F.normalize(torch.tensor([1.0, -1.0] * 8), dim=0)
+        enc_rep = net.encode_chunk_equivariant(taps, meta, e_rep, dp_top)
+        self.assertGreater(float(enc_rep['ar_next'][0].detach().norm()), 0.5)
+        self.assertAlmostEqual(float(enc_rep['ar_next'][-1].detach().norm()), 0.0, places=6)
+
+    def test_plan0113_cycle_free_decode_speaker_scope_and_weighted_d2l_merge(self):
+        import re
+        from types import SimpleNamespace
+        from rolling.session_runner import SessionRunner
+
+        runner = SessionRunner()
+        hdr = FixedHeader('sys', '{}', 'rules')
+        _, plain_u = SessionRunner.build_turn_messages(hdr, SingleTurnInput('Q?', 'obs'))
+        self.assertEqual(plain_u, 'Q?\nobs')
+        _, tool_u = SessionRunner.build_turn_messages(hdr, SingleTurnInput('Q?', '<tool_response>\nrow\n</tool_response>'))
+        self.assertTrue(tool_u.endswith('</tool_response>\n\nQ?'))
+
+        cycle = [11, 12, 13, 14, 15, 16]
+        step = {'n': 0}
+
+        def _loop_step(_ids, _obs, _act):
+            t = cycle[step['n'] % len(cycle)]
+            step['n'] += 1
+            v = torch.full((32,), -5.0)
+            v[t] = 5.0
+            v[31] = 1.0
+            return v
+
+        res = runner.run_turn(hdr, torch.tensor([[1, 2]]), slice(0, 2), {31},
+                              step_forward_fn=_loop_step, decode_tokens_fn=lambda xs: ','.join(map(str, xs)),
+                              needs_wash=False, max_new_tokens=64)
+        self.assertEqual(res.finish_reason, 'stop')
+        self.assertEqual(res.token_ids[-1], 31)
+        self.assertLessEqual(len(res.token_ids), 13)
+
+        class _Tok:
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=True):
+                parts = list(re.finditer(r'\S+', text))
+                return dict(input_ids=list(range(1, len(parts) + 1)),
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+
+        class _Clean:
+            device = torch.device('cpu')
+            tokenizer = _Tok()
+            @staticmethod
+            def model(input_ids, **kw):
+                return SimpleNamespace(hidden_states=tuple(torch.ones(1, input_ids.shape[1], 16) for _ in range(12)))
+
+        z8, zf = torch.empty(0, dtype=torch.int8), torch.empty(0, dtype=torch.float32)
+        pool, _, _ = ingest_context_turns(
+            [
+                dict(msg_id='c1', turn_id=1, timestamp='2026-05-08', speaker_ref='Caroline',
+                     user_text='Thanks Melanie! My grandma is from Sweden.', assistant_text=''),
+                dict(msg_id='m1', turn_id=2, timestamp='2026-05-08', speaker_ref='Melanie',
+                     user_text='We went camping by the mountain lake.', assistant_text=''),
+            ],
+            _Clean(), ContextSlotPool(), near_budget_tokens=0,
+            encode_fn=lambda _t, m: SlotRecord(m, torch.zeros(4, 8), torch.zeros(64), z8, z8, zf, zf, zf,
+                                               d2l_a_bf16=torch.ones(2, 4, 24, dtype=torch.bfloat16),
+                                               d2l_b_bf16=torch.ones(2, 4, 16, dtype=torch.bfloat16)),
+            chunk_tokens=120, tail_overlap_tokens=16, tap_layers=(8,),
+            session_aligned=True, speaker_aligned=True,
+        )
+        self.assertEqual([s.meta.subject_id for s in pool.slots], ['Caroline', 'Melanie'])
+        net = HyperBridgeNet(16, 24, n_layers=12, tap_layers=(2, 5, 8), hook_layers=(6, 11),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=4)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.null_state[0] = 0.5
+            net.read_head.weight[:, 0] = 1.0
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+            net.lex_weight.fill_(3.0)
+        art = ProviderHyperArtifact(net)
+        view = DualTrackBankView(tuple(pool.slots), {}, {}, {}, -1)
+        rs_lure = net.forward_read(torch.ones(16), view, query_text="What country is Melanie's grandma from?")
+        self.assertEqual(prepare_active_slots(rs_lure, art, torch.device('cpu'))[1], ())
+        rs_hit = net.forward_read(torch.ones(16), view, query_text="What country is Caroline's grandma from?")
+        self.assertEqual(prepare_active_slots(rs_hit, art, torch.device('cpu'))[1], (pool.slots[0].meta.slot_id,))
+
+    def test_plan0115_prefill_kv_isolation_header_authority_and_frozen_writer_router(self):
+        from rolling.hyper_bridge import attach_equivariant_extractor, encode_slot
+        from rolling.hyper_train import _SERVING_SYSTEM, _fit_router_and_action_heads, HyperTrainConfig, SyntheticEpisode
+
+        self.assertEqual(_SERVING_SYSTEM, FixedHeader('Answer the question concisely and directly.', '', '').render())
+        net = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2)
+        art = attach_equivariant_extractor(
+            ProviderHyperArtifact(net),
+            lambda _txt, n: (torch.ones(n, 16), torch.ones(n, 24)),
+        )
+        taps = {1: torch.randn(4, 16), 3: torch.randn(4, 16)}
+        slot = encode_slot(taps, SlotMeta('eq1', 'ctx_stream', 'm1', 1, 1, (0, 10), 0, claim_text='alpha value'), art)
+        view = DualTrackBankView((slot,), {}, {}, {}, -1)
+        rs = net.forward_read(torch.ones(16), view, query_text='alpha value')
+        dfn, chosen = prepare_active_slots(rs, art, torch.device('cpu'))
+        self.assertEqual(chosen, ('eq1',))
+        x5 = torch.randn(1, 5, 24)
+        for layer_i in (2, 3):
+            out5 = dfn(layer_i, x5)
+            self.assertEqual(out5.shape, (1, 5, 16))
+            self.assertGreater(out5[:, :-1, :].count_nonzero(), 0)
+            self.assertGreater(out5[:, -1:, :].count_nonzero(), 0)
+            torch.testing.assert_close(out5[:, :1, :], dfn(layer_i, x5[:, :1, :]), atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(out5[:, -1:, :], dfn(layer_i, x5[:, -1:, :]), atol=1e-5, rtol=1e-5)
+
+        w_before = [t.clone() for t in (net.u, net.v, net.core_head.weight, net.eq_q_head.weight)]
+        q_before, a_before = net.query_proj.weight.clone(), net.action_head.weight.clone()
+        ep = SyntheticEpisode('p115', 'A', 'CTX_STREAM', ('alpha note',), 'When did alpha run?', 'alpha', '', (0,),
+                              action='SEARCH', phrase='alpha')
+        row = dict(ep=ep, h_probe=torch.ones(16), u_hiddens=torch.ones(4, 16), taps=(taps,), span=(2, 3))
+        cfg = HyperTrainConfig(hook_layers=(2, 3), tap_layers=(1, 3), output_dir=Path('.'),
+                               steps=4, learning_rate=5e-3, bank_distractors=0)
+        _fit_router_and_action_heads(net, [row], cfg, 'cpu', started=0.0, calibrate_router=True, freeze_writer=True)
+        for b_t, a_t in zip(w_before, (net.u, net.v, net.core_head.weight, net.eq_q_head.weight)):
+            self.assertTrue(torch.equal(b_t, a_t))
+        self.assertFalse(torch.equal(q_before, net.query_proj.weight))
+        self.assertFalse(torch.equal(a_before, net.action_head.weight))
+
+    def test_plan0116_multi_turn_scene_speaker_exchange_scoping(self):
+        from types import SimpleNamespace
+
+        class _Tok:
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+                parts = list(re.finditer(r'\S+', text))
+                return dict(input_ids=list(range(1, len(parts) + 1)),
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+
+        class _Clean:
+            device = torch.device('cpu')
+            tokenizer = _Tok()
+            @staticmethod
+            def model(input_ids, **kw):
+                return SimpleNamespace(hidden_states=tuple(torch.ones(1, input_ids.shape[1], 16) for _ in range(12)))
+
+        z8, zf = torch.empty(0, dtype=torch.int8), torch.empty(0, dtype=torch.float32)
+        pool, _, _ = ingest_context_turns(
+            [
+                dict(msg_id='t1', turn_id=1, timestamp='2026-05-08', speaker_ref='Melanie',
+                     user_text='Nice necklace Caroline! What do your nieces enjoy outdoors?', assistant_text=''),
+                dict(msg_id='t2', turn_id=2, timestamp='2026-05-08', speaker_ref='Caroline',
+                     user_text='My grandma from Sweden gave it to me! They enjoy kayaking and stargazing.', assistant_text=''),
+            ],
+            _Clean(), ContextSlotPool(), near_budget_tokens=0,
+            encode_fn=lambda _t, m: SlotRecord(m, torch.zeros(4, 8), torch.zeros(64), z8, z8, zf, zf, zf,
+                                               d2l_a_bf16=torch.ones(2, 4, 24, dtype=torch.bfloat16),
+                                               d2l_b_bf16=torch.ones(2, 4, 16, dtype=torch.bfloat16)),
+            chunk_tokens=240, tail_overlap_tokens=48, tap_layers=(8,),
+            session_aligned=True, speaker_aligned=False,
+        )
+        self.assertEqual(len(pool.slots), 1)
+        self.assertEqual(pool.slots[0].meta.subject_id, '')
+        net = HyperBridgeNet(16, 24, n_layers=12, tap_layers=(2, 5, 8), hook_layers=(6, 11),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=4)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.null_state[0] = 0.5
+            net.read_head.weight[:, 0] = 1.0
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+            net.lex_weight.fill_(3.0)
+        art = ProviderHyperArtifact(net)
+        view = DualTrackBankView(tuple(pool.slots), {}, {}, {}, -1)
+        # Cross-speaker lure inside a single 2-party scene slot routes to NULL:
+        rs_lure = net.forward_read(torch.ones(16), view, query_text="What country is Melanie's grandma from?")
+        self.assertEqual(prepare_active_slots(rs_lure, art, torch.device('cpu'))[1], ())
+        # Direct speaker fact AND partner-question -> speaker-reply exchange both activate the coherent scene slot:
+        rs_direct = net.forward_read(torch.ones(16), view, query_text="What country is Caroline's grandma from?")
+        self.assertEqual(prepare_active_slots(rs_direct, art, torch.device('cpu'))[1], (pool.slots[0].meta.slot_id,))
+        rs_qa = net.forward_read(torch.ones(16), view, query_text="What do Caroline's nieces enjoy outdoors?")
+        self.assertEqual(prepare_active_slots(rs_qa, art, torch.device('cpu'))[1], (pool.slots[0].meta.slot_id,))
+
+    def test_plan0117_space_dual_dp_top_mixing_preserves_timestamps(self):
+        from rolling import ModelGeometry
+
+        class _SpaceDualTok:
+            _id_to_s = {1: '[2026-12-01]', 2: ' is', 3: ' Parquet', 4: 'Parquet', 5: '\n'}
+            _s_to_id = {v: k for k, v in _id_to_s.items()}
+            def decode(self, ids, **kw):
+                return ''.join(self._id_to_s.get(int(i), '') for i in ids)
+            def encode(self, text, **kw):
+                if text == 'Parquet':
+                    return [4]
+                if text.endswith('\n'):
+                    return [5]
+                return [1, 2, 3]
+            def apply_chat_template(self, msgs, **kw):
+                return '<user>.\n<assistant>\n'
+
+        class _ToyLM(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = torch.nn.Embedding(8, 8)
+                self.head = torch.nn.Linear(8, 8, bias=False)
+                self.model = torch.nn.Module()
+                blk = torch.nn.Module()
+                blk.mlp = torch.nn.Module()
+                blk.mlp.down_proj = torch.nn.Linear(12, 8, bias=False)
+                self.model.layers = torch.nn.ModuleList([blk])
+                self.model.norm = torch.nn.RMSNorm(8)
+                with torch.no_grad():
+                    self.emb.weight.zero_()
+                    self.emb.weight[1, 0] = 1.0
+                    self.emb.weight[3, 1] = 1.0
+                    self.emb.weight[4, 2] = 1.0
+                    self.emb.weight[5, 3] = 1.0
+            def get_input_embeddings(self):
+                return self.emb
+            def get_output_embeddings(self):
+                return self.head
+            def forward(self, input_ids, **kw):
+                h = self.emb(input_ids)
+                x_in = torch.nn.functional.pad(h, (0, 4))
+                out = self.model.layers[0].mlp.down_proj(x_in)
+                return type('O', (), {'logits': self.head(self.model.norm(out))})()
+
+        torch.manual_seed(117)
+        lm = _ToyLM().eval()
+        dec, mtype, _ = ModelGeometry.inspect_model(lm)
+        geom = ModelGeometry.from_model(lm, dec, (0,), mtype)
+        ext = geom.make_equivariant_extractor(lm, _SpaceDualTok(), 0)
+        e_tok, dp_top = ext('[2026-12-01] is Parquet', 3)
+        self.assertEqual(e_tok.shape, (3, 8))
+        self.assertEqual(dp_top.shape, (3, 12))
+        # Timestamp row 0 stays non-zero, and row 2 keeps 100% pure in-context dp_top (zero dp_ns mixing into axis 2):
+        self.assertGreater(float(e_tok[0].norm()), 0.5)
+        self.assertGreater(float(dp_top[2, 1]), 0.5)
+        self.assertAlmostEqual(float(dp_top[2, 2]), 0.0, places=6)
+
+    def test_plan0118_session_runner_blocks_non_adjacent_quasi_periodic_loops(self):
+        from rolling.session_runner import FixedHeader, SessionRunner
+        hdr = FixedHeader('sys', '[]', 'rules')
+        prompt = torch.tensor([[1, 2, 3]])
+        stop_tok = 99
+        quote_17 = list(range(10, 27))
+        script = quote_17 + [70, 71, 72] + quote_17 + [80, 81, 82] + quote_17
+        step_i = {'k': 0}
+
+        def step_fwd(_ids, _obs, _act):
+            logits = torch.full((1, 128), -10.0)
+            logits[0, stop_tok] = 1.0
+            k = step_i['k']
+            step_i['k'] = k + 1
+            want = script[k] if k < len(script) else 10
+            logits[0, want] = 5.0
+            return logits
+
+        res = SessionRunner().run_turn(
+            hdr, prompt, slice(0, 3), {stop_tok},
+            step_forward_fn=step_fwd, decode_tokens_fn=lambda t: ','.join(map(str, t)),
+            needs_wash=False, max_new_tokens=64,
+        )
+        self.assertEqual(res.finish_reason, 'stop')
+        self.assertEqual(res.token_ids[-1], stop_tok)
+        self.assertLess(len(res.token_ids), 42)
+        # Verify 11-gram is allowed twice (legitimate quotation + mention) and only blocked on 3rd occurrence:
+        phrase_11 = list(range(40, 51))
+        script_11 = phrase_11 + [91, 92] + phrase_11 + [93, 94] + phrase_11
+        idx_11 = {'k': 0}
+
+        def step_fwd_11(_ids, _obs, _act):
+            logits = torch.full((1, 128), -10.0)
+            logits[0, stop_tok] = 1.0
+            k = idx_11['k']
+            idx_11['k'] = k + 1
+            logits[0, script_11[k] if k < len(script_11) else 40] = 5.0
+            return logits
+
+        res_11 = SessionRunner().run_turn(
+            hdr, prompt, slice(0, 3), {stop_tok},
+            step_forward_fn=step_fwd_11, decode_tokens_fn=lambda t: ','.join(map(str, t)),
+            needs_wash=False, max_new_tokens=64,
+        )
+        self.assertEqual(res_11.finish_reason, 'stop')
+        # Token 50 appeared twice (after two full phrase_11 occurrences) and was blocked on the 3rd attempt:
+        self.assertEqual(res_11.token_ids.count(50), 2)
+
+    def test_plan0120_null_read_zero_writer_grad_and_batched_context_stream(self):
+        from rolling.hyper_train import (
+            HyperTrainConfig, SyntheticEpisode, _train_single_core, build_training_worlds,
+            cache_training_episodes, training_objective,
+        )
+
+        # 1. Synthetic adverbial-vs-destination counterfactual pair present in both languages
+        worlds = build_training_worlds(repeats=1)
+        where_eps = [e for e in worlds if e.pair_id.endswith('-where-go')]
+        self.assertEqual({e.rival for e in where_eps}, {'下周二', 'next Tuesday'})
+
+        # 2. training_objective(supervise_tokens=False) omits ce, kl, and greedy (zero-KL NULL read decoupling)
+        lg = torch.tensor([[1.0, 2.5, 0.2]], requires_grad=True)
+        t_dist = (torch.tensor([[0, 1]]), torch.log(torch.tensor([[0.9, 0.1]])), torch.tensor([0.0]))
+        b_dist = (torch.tensor([[0, 1]]), torch.log(torch.tensor([[0.1, 0.9]])), torch.tensor([0.0]))
+        ptr = torch.zeros(1, 2, 4, requires_grad=True)
+        _, terms_off = training_objective(
+            lg.expand(2, -1), torch.tensor([0, 0]), t_dist, dict(action=torch.zeros(5)),
+            dict(action=0, read_target=None, coarse_positive=(), override=torch.tensor([-1]), span=None),
+            base_teacher=b_dist, supervise_tokens=False,
+            pointer_logits=ptr,
+            pointer_targets=torch.tensor([[[1, 0, 0, 0], [0, 0, 1, 1]]], dtype=torch.bool),
+        )
+        # One NULL target at the first step, two equivalent continuations at the second.
+        torch.testing.assert_close(terms_off['ptr'], -torch.tensor(0.25 * 0.50).log())
+        terms_off['ptr'].backward()
+        torch.testing.assert_close(ptr.grad[0, 1], torch.tensor([0.25, 0.25, -0.25, -0.25]))
+        self.assertNotIn('ce', terms_off)
+        self.assertNotIn('kl', terms_off)
+        self.assertNotIn('greedy', terms_off)
+
+        # An unsupported example trains routing and pointer silence while leaving value factors frozen.
+        class _FastTok(TinyTokenizer):
+            is_fast, eos_token_id = True, 0
+            def __call__(self, text, **kw):
+                parts = list(re.finditer(r'\w+|[^\s\w]', text))
+                return dict(input_ids=[self.vocab.setdefault(m.group(0), 1 + len(self.vocab) % 254) for m in parts],
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+
+        class _MaskTinyQwen(TinyQwen):
+            def forward(self, input_ids, attention_mask=None, **kw):
+                return super().forward(input_ids, **kw)
+
+        torch.manual_seed(120)
+        model = _MaskTinyQwen().eval().requires_grad_(False)
+        tok = _FastTok()
+        ep_null = SyntheticEpisode('p120-null', 'A', 'KB_OMEGA', ('alpha beta note',), 'alpha beta limit?',
+                                   'unknown', '', ())
+        ext = lambda _txt, n: (torch.ones(n, 64), torch.ones(n, 128))
+        cached = cache_training_episodes(model, tok, [ep_null], (34, 35), (0, 3), equivariant_extractor=ext)
+        init_d = {l: (torch.eye(8, 128), torch.eye(64, 8)) for l in (34, 35)}
+        cfg = HyperTrainConfig(hook_layers=(34, 35), tap_layers=(0, 3), output_dir=Path('.'),
+                               steps=1, learning_rate=1e-3, rank_shared=8, rank_slot=2, key_dim=8,
+                               d_model=16, read_heads=2, bank_distractors=0, grad_accum=1, checkpoint_layers=False)
+        grads: dict[int, torch.Tensor | None] = {}
+        real_clip = torch.nn.utils.clip_grad_norm_
+        def _snap(params, max_norm):
+            plist = list(params)
+            for p in plist:
+                grads[id(p)] = None if p.grad is None else p.grad.detach().clone()
+            return real_clip(plist, max_norm)
+        from time import perf_counter
+        with patch('torch.nn.utils.clip_grad_norm_', side_effect=_snap):
+            art, _, _ = _train_single_core('per_layer', cfg, model, tok, cached, (), init_d,
+                                           36, 64, 128, torch.device('cpu'), perf_counter(), equivariant_extractor=ext)
+        for writer_p in (art.net.v, art.net.core_head.weight, art.net.next_salience.weight, art.net.eq_g_lex_head.weight):
+            g = grads[id(writer_p)]
+            self.assertTrue(g is None or float(g.abs().sum()) == 0.0)
+        for router_p in (art.net.read_head.weight, art.net.null_state, art.net.start_bias):
+            g = grads[id(router_p)]
+            self.assertIsNotNone(g)
+            self.assertGreater(float(g.abs().sum()), 0.0)
+
+        # 4. ingest_context_turns(tail_overlap_tokens=0) batched forward matches single-chunk forward
+        class _CharTok:
+            pad_token_id = 0
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=True):
+                return dict(input_ids=[1 + ord(c) % 250 for c in text],
+                            offset_mapping=[(i, i + 1) for i in range(len(text))])
+
+        class _CausalMaskedTiny(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.emb = nn.Embedding(256, 16)
+                self.qkv = nn.Linear(16, 48, bias=False)
+                self.proj = nn.Linear(16, 16, bias=False)
+                self.batch_sizes: list[int] = []
+
+            def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False,
+                        output_hidden_states=False):
+                self.batch_sizes.append(int(input_ids.shape[0]))
+                h0 = self.emb(input_ids)
+                q, k, v = self.qkv(h0).chunk(3, dim=-1)
+                scores = (q @ k.transpose(-2, -1)) / 4.0
+                seq = input_ids.shape[1]
+                causal = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
+                scores = scores.masked_fill(causal[None, :, :], -1e9)
+                if attention_mask is not None:
+                    scores = scores.masked_fill((attention_mask == 0)[:, None, :], -1e9)
+                h1 = h0 + self.proj(scores.softmax(dim=-1) @ v)
+                h2 = h1 + 0.25 * self.proj(h1.tanh())
+                return SimpleNamespace(hidden_states=(h0, h1, h2))
+
+        class _UnbatchedWrap(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+                self.batch_sizes: list[int] = []
+            def forward(self, input_ids, past_key_values=None, use_cache=False, output_hidden_states=False):
+                self.batch_sizes.append(int(input_ids.shape[0]))
+                return self.inner(input_ids=input_ids, past_key_values=past_key_values,
+                                  use_cache=use_cache, output_hidden_states=output_hidden_states)
+
+        torch.manual_seed(121)
+        batched_mdl = _CausalMaskedTiny().eval()
+        single_mdl = _UnbatchedWrap(batched_mdl).eval()
+        turns = [dict(turn_id=i + 1, msg_id=f'm{i}', timestamp=f't{i}',
+                      content=chr(ord('a') + (i % 10)) * (3 + (i % 7)) + '.') for i in range(17)]
+        b_calls, s_calls = [], []
+        z8, zf = torch.empty(0, dtype=torch.int8), torch.empty(0, dtype=torch.float32)
+        def _run_ing(mdl, sink):
+            ad = SimpleNamespace(model=mdl, tokenizer=_CharTok(), device=torch.device('cpu'))
+            return ingest_context_turns(
+                turns, ad, ContextSlotPool(), 0,
+                lambda h, m: (sink.append((h, m)) or SlotRecord(m, torch.zeros(4, 8), torch.zeros(64), z8, z8, zf, zf, zf)),
+                chunk_tokens=16, tail_overlap_tokens=0, tap_layers=(0, 1), message_aligned=True,
+            )
+        _, _, b_rcpt = _run_ing(batched_mdl, b_calls)
+        batched_sizes = list(batched_mdl.batch_sizes)
+        _, _, s_rcpt = _run_ing(single_mdl, s_calls)
+        self.assertEqual(batched_sizes, [16, 1])
+        self.assertEqual(single_mdl.batch_sizes, [1] * 17)
+        self.assertEqual(b_rcpt, s_rcpt)
+        self.assertEqual([m for _, m in b_calls], [m for _, m in s_calls])
+        for (bh, _), (sh, _) in zip(b_calls, s_calls, strict=True):
+            for layer_i in (0, 1):
+                torch.testing.assert_close(bh[layer_i], sh[layer_i], atol=1e-5, rtol=1e-5)
+
+    def test_plan0121_clause_scope_anchor_comp_ids_and_two_speaker_null(self):
+        from rolling.hyper_bridge import _slot_speaker_term_docs, extract_content_terms
+        from rolling.hyper_train import build_router_action_episodes
+
+        def _spk_terms(claim: str, spk: str) -> dict[str, int]:
+            docs = _slot_speaker_term_docs(SlotMeta('spk', 'ctx_stream', 'm0', 1, 2, (0, len(claim)), 0, claim_text=claim))
+            return docs[frozenset(extract_content_terms(spk))]
+
+        # (a) Compound turn declarative assertions do not leak; negative replies block inheritance; affirmative Q->A inherits
+        neg_reply = (
+            '[2026-05-08] Melanie: I ran a 5K charity race today! Have you ever tried running?\n'
+            '[2026-05-08] Caroline: Nope, never!'
+        )
+        caroline_neg = _spk_terms(neg_reply, 'Caroline')
+        melanie_neg = _spk_terms(neg_reply, 'Melanie')
+        self.assertIn('charity', melanie_neg)
+        self.assertIn('rac', melanie_neg)
+        for leaked in ('charity', 'rac', 'run'):
+            self.assertNotIn(leaked, caroline_neg)
+
+        polite_reply = (
+            '[2026-05-08] Melanie: I ran a 5K charity race today! Have you ever tried running?\n'
+            '[2026-05-08] Caroline: Good for you!'
+        )
+        caroline_pol = _spk_terms(polite_reply, 'Caroline')
+        for leaked in ('charity', 'rac'):
+            self.assertNotIn(leaked, caroline_pol)
+        self.assertIn('run', caroline_pol)
+
+        aff_reply = (
+            '[2026-05-08] Caroline: Did you adopt the rescue corgi?\n'
+            '[2026-05-08] Melanie: Yes, yesterday!'
+        )
+        self.assertIn('corgi', _spk_terms(aff_reply, 'Melanie'))
+
+        zh_neg = (
+            '[2026-05-08] 顾清禾: 我跑了慈善长跑。你参加过马拉松吗？\n'
+            '[2026-05-08] 沈牧云: 从未参加过。'
+        )
+        shen_neg = _spk_terms(zh_neg, '沈牧云')
+        self.assertNotIn('慈善', shen_neg)
+        self.assertNotIn('马拉', shen_neg)
+
+        # (b) Core-predicate anchor gating in forward_read: generic distractors excluded from comp_ids; anchor matches kept
+        net = HyperBridgeNet(24, 24, n_layers=12, tap_layers=(2, 5, 8), hook_layers=(6, 11),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=3)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+            net.lex_weight.fill_(4.0)
+            net.head_budget.bias.copy_(torch.tensor([0.60, 0.20, 0.20]).log())
+        art = ProviderHyperArtifact(net)
+        z8, zf = torch.empty(0, dtype=torch.int8), torch.empty(0, dtype=torch.float32)
+
+        def _d2l_slot(idx: int, claim: str, slot_id: str, session_key: str = '') -> SlotRecord:
+            a = torch.zeros(2, 1, 24, dtype=torch.bfloat16)
+            b = torch.zeros(2, 1, 24, dtype=torch.bfloat16)
+            if idx < 3:
+                a[:, 0, idx * 4:(idx + 1) * 4] = 1.0
+                b[:, 0, idx * 4:(idx + 1) * 4] = 2.0
+            meta = SlotMeta(slot_id, 'ctx_stream', f'm{idx}', idx + 1, idx + 1, (0, len(claim)), idx,
+                            claim_text=claim, session_key=session_key)
+            return SlotRecord(meta, torch.ones(4, 8), torch.zeros(64), z8, z8, zf, zf, zf,
+                              d2l_a_bf16=a, d2l_b_bf16=b)
+
+        dist_slots = (
+            _d2l_slot(0, '[2026-03-01] Jon: Looking for Marley flooring for my dance studio.', 's0', '2026-03-01'),
+            _d2l_slot(1, '[2026-04-01] Jon: Practiced jazz routines at my dance studio.', 's1', '2026-04-01'),
+            _d2l_slot(2, '[2026-05-01] Jon: Painted mirrors inside my dance studio notes notes.', 's2', '2026-05-01'),
+            _d2l_slot(3, '[2026-06-01] Gina: Visited the dance studio for design notes.', 's3', '2026-06-01'),
+            *(_d2l_slot(4 + j, f'[2026-07-0{j + 1}] Gina: Brewed herbal tea batch {j} at home.', f'dbg{j}', f'2026-07-0{j + 1}') for j in range(4)),
+        )
+        rs_dist = net.forward_read(torch.ones(24), DualTrackBankView(dist_slots, {}, {}, {}, -1),
+                                   query_text='Jon dance studio flooring')
+        dfn_dist, chosen_dist = prepare_active_slots(rs_dist, art, device=torch.device('cpu'))
+        self.assertEqual(chosen_dist[0], 's0')
+        self.assertNotIn('s2', chosen_dist)
+        p0, p1 = torch.zeros(1, 1, 24), torch.zeros(1, 1, 24)
+        p0[0, 0, 0:4] = 1.0
+        p1[0, 0, 4:8] = 1.0
+        self.assertGreater(float(dfn_dist(6, p0)[0, 0, 0]), 7.0)
+        self.assertLess(float(dfn_dist(6, p1)[0, 0, 4]), float(dfn_dist(6, p0)[0, 0, 0]))
+
+        # Empty query_text on non-empty bank stays safe (evidence == [])
+        rs_empty = net.forward_read(torch.ones(24), DualTrackBankView(dist_slots, {}, {}, {}, -1), query_text='')
+        self.assertEqual(len(rs_empty['records']), len(dist_slots))
+
+        # Multi-session slots across distinct session_keys all activate via head_weights @ pi with sqrt(w/w_top) gain
+        camp_slots = (
+            _d2l_slot(0, '[2026-04-01] Tessa: We camped at Ferncliff Ridge by the lake.', 'c0', '2026-04-01'),
+            _d2l_slot(1, '[2026-06-01] Tessa: We camped at Mirror Fjord by the lake notes.', 'c1', '2026-06-01'),
+            _d2l_slot(2, '[2026-08-01] Tessa: We camped at Aspen Hollow by the lake notes notes.', 'c2', '2026-08-01'),
+            *(_d2l_slot(3 + j, f'[2026-09-0{j + 1}] Gavin: Rowed across the lake on day {j}.', f'lk{j}', f'2026-09-0{j + 1}') for j in range(4)),
+        )
+        rs_camp = net.forward_read(torch.ones(24), DualTrackBankView(camp_slots, {}, {}, {}, -1),
+                                   query_text='Tessa camped lake')
+        dfn_camp, chosen_camp = prepare_active_slots(rs_camp, art, device=torch.device('cpu'))
+        self.assertEqual(set(chosen_camp), {'c0', 'c1', 'c2'})
+        top_camp_idx = int(chosen_camp[0][1:])
+        for i in range(3):
+            probe = torch.zeros(1, 1, 24)
+            probe[0, 0, i * 4:(i + 1) * 4] = 1.0
+            self.assertGreater(float(dfn_camp(6, probe)[0, 0, i * 4]), 7.0 if i == top_camp_idx else 5.0)
+
+        # (c) build_router_action_episodes uses 2-speaker chunks on cross-speaker support=() DIRECT lures, preserving action counts
+        eps = build_router_action_episodes(repeats=2, seed=97)
+        self.assertEqual(Counter(e.action for e in eps), {'DIRECT': 187, 'CLARIFY': 2, 'COUNT': 26, 'SEARCH': 56, 'WINDOW': 10})
+        dirconv = [e for e in eps if '-dirconv-' in e.pair_id]
+        self.assertEqual(len(dirconv), 24)
+        self.assertTrue(all(e.action == 'DIRECT' for e in dirconv))
+        lures = [e for e in dirconv if not e.support]
+        self.assertEqual(len(lures), 6)
+        with torch.no_grad():
+            net.null_state[0] = 0.5
+            net.read_head.weight[:, 0] = 1.0
+        for idx_l, ep in enumerate(lures):
+            self.assertEqual(len(ep.chunks), 1)
+            meta = SlotMeta(f'lure-{idx_l}', 'ctx_stream', f'm-{idx_l}', 1, 2, (0, len(ep.chunks[0])), 0,
+                            claim_text=ep.chunks[0])
+            self.assertEqual(len(_slot_speaker_term_docs(meta)), 2)
+            rec = SlotRecord(meta, torch.zeros(4, 8), torch.zeros(64), z8, z8, zf, zf, zf,
+                             d2l_a_bf16=torch.ones(2, 1, 24, dtype=torch.bfloat16),
+                             d2l_b_bf16=torch.ones(2, 1, 24, dtype=torch.bfloat16))
+            rs_lure = net.forward_read(torch.ones(24), DualTrackBankView((rec,), {}, {}, {}, -1), query_text=ep.question)
+            self.assertEqual(prepare_active_slots(rs_lure, art, device=torch.device('cpu'))[1], ())
+
+    def test_plan0122_zero_kl_null_dev_pairs_helper_and_when_disambiguation(self):
+        from time import perf_counter
+        from rolling.hyper_train import (
+            HyperTrainConfig, SyntheticEpisode, _SERVING_SYSTEM, _chat_ids, _episode_slot_meta,
+            _train_single_core, build_router_action_episodes, cache_prefix, cache_training_episodes,
+            eval_hyperbridge_dev_pairs,
+        )
+        from slot.d2l_run import extract_tap_hiddens
+
+        class _FastTok(TinyTokenizer):
+            is_fast, eos_token_id = True, 0
+            def __call__(self, text, **kw):
+                parts = list(re.finditer(r'\w+|[^\s\w]', text))
+                return dict(input_ids=[self.vocab.setdefault(m.group(0), 1 + len(self.vocab) % 254) for m in parts],
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+
+        class _MaskTinyQwen(TinyQwen):
+            def forward(self, input_ids, attention_mask=None, **kw):
+                return super().forward(input_ids, **kw)
+            def generate(self, input_ids, max_new_tokens=8, **kw):
+                return super().generate(input_ids, max_new_tokens=min(max_new_tokens, 2), **kw)
+
+        torch.manual_seed(122)
+        model = _MaskTinyQwen()
+        model.model.layers = nn.ModuleList(list(model.model.layers)[:4])
+        model.eval().requires_grad_(False)
+        tok = _FastTok()
+        pos_a = SyntheticEpisode('p122-cf', 'A', 'KB_OMEGA', ('Unit alpha port is 6101.',),
+                                 'Unit alpha port?', '6101', '6102', (0,))
+        pos_b = SyntheticEpisode('p122-cf', 'B', 'KB_OMEGA', ('Unit alpha port is 6102.',),
+                                 'Unit alpha port?', '6102', '6101', (0,))
+        null_1 = SyntheticEpisode('p122-null-1', 'A', 'KB_OMEGA', ('Unit beta note gamma.',),
+                                  'Unit zeta travel cap?', 'unknown', '', ())
+        null_2 = SyntheticEpisode('p122-null-2', 'A', 'KB_OMEGA', ('Unit delta tea herbal.',),
+                                  'Unit omega budget cap?', 'unknown', '', ())
+        ext = lambda _txt, n: (torch.ones(n, 64), torch.ones(n, 128))
+        cached = cache_training_episodes(model, tok, [pos_a, pos_b, null_1, null_2],
+                                         (2, 3), (0, 1), equivariant_extractor=ext)
+        init_d = {l: (torch.eye(8, 128), torch.eye(64, 8)) for l in (2, 3)}
+        cfg = HyperTrainConfig(hook_layers=(2, 3), tap_layers=(0, 1), output_dir=Path('.'),
+                               steps=16, learning_rate=5e-3, rank_shared=8, rank_slot=2, key_dim=8,
+                               d_model=16, read_heads=2, bank_distractors=1, grad_accum=1, checkpoint_layers=True)
+        eval_eps = (pos_a, pos_b)
+        art, m_train, c_train = _train_single_core('per_layer', cfg, model, tok, cached, eval_eps, init_d,
+                                                   4, 64, 128, torch.device('cpu'), perf_counter(),
+                                                   equivariant_extractor=ext)
+        for ep in eval_eps:
+            taps = {l: t for l, t in zip(cfg.tap_layers,
+                    extract_tap_hiddens(model, tok, ep.chunks[0], cfg.tap_layers, max_len=512), strict=True)}
+            slot = encode_slot(taps, _episode_slot_meta(ep, 0, 0), art)
+            view = DualTrackBankView((slot,), {slot.meta.slot_id: True}, {}, {}, 0)
+            prompt = _chat_ids(tok, ep.question, system=_SERVING_SYSTEM)
+            h_probe = cache_prefix(model, prompt, min(cfg.hook_layers))[0][0, -1]
+            rs = art.net.forward_read(h_probe, view, query_text=ep.question)
+            mix_mass = float((rs['head_weights'] @ rs['pi']).sum().detach())
+            self.assertGreaterEqual(mix_mass, 0.50)
+            dfn, active_ids = prepare_active_slots(rs, art, device=torch.device('cpu'))
+            self.assertIsNotNone(dfn)
+            self.assertTrue(active_ids)
+
+        m_eval, c_eval = eval_hyperbridge_dev_pairs(art, cfg, model, tok, eval_eps)
+        self.assertEqual(set(m_eval), set(m_train))
+        self.assertEqual(set(c_eval), set(c_train))
+        self.assertEqual(m_train['samples'], len(cached))
+        self.assertEqual(m_eval['samples'], len(eval_eps))
+        self.assertEqual(m_eval['CF_PairAcc'], m_train['CF_PairAcc'])
+        self.assertEqual(m_eval['free_CF_PairAcc'], m_train['free_CF_PairAcc'])
+        self.assertAlmostEqual(m_eval['mean_margin'], m_train['mean_margin'], places=5)
+        # Inspect the objective actually used by a checkpointed forward. Each source occurrence can win.
+        from rolling.hyper_train import training_objective
+        repeated = SyntheticEpisode('repeat', 'A', 'KB_OMEGA',
+                                    ('Unit alpha pattern is red blue red green, again red blue red green.',),
+                                    'State the alpha pattern.', 'Approved value: red blue red green.', '', (0,),
+                                    pointer_value='red blue red green')
+        paired_cache = cache_training_episodes(model, tok, [repeated], (2, 3), (0, 1), equivariant_extractor=ext)
+        with patch('rolling.hyper_train.training_objective', wraps=training_objective) as objective:
+            _train_single_core('per_layer', replace(cfg, steps=1), model, tok, paired_cache, (), init_d,
+                               4, 64, 128, torch.device('cpu'), perf_counter(), equivariant_extractor=ext)
+        args, kw = objective.call_args
+        self.assertEqual(kw['pointer_logits'].shape[:2], (1, len(args[1])))
+        labels = [row.nonzero().flatten().tolist() for row in kw['pointer_targets'][0]]
+        self.assertEqual(labels, [[0], [0], [0], [1], [6, 12], [7, 13], [8, 14], [9, 15], [0]])
+        m_default, _ = eval_hyperbridge_dev_pairs(art, cfg, model, tok)
+        self.assertEqual(m_default['pair_count'], 16)
+        self.assertEqual(m_default['samples'], 32)
+        bad_ep = SimpleNamespace(pair_id='bad', world='A', track='KB_OMEGA', chunks=('port 8443',),
+                                 question='port?', truth='8443', rival='9443', support=(0,),
+                                 scopes=(), confidence=1.0, condition_type='if', slot_priors=())
+        with self.assertRaises(RuntimeError):
+            eval_hyperbridge_dev_pairs(art, cfg, model, tok, (bad_ep,))
+        with self.assertRaises(ValueError):
+            eval_hyperbridge_dev_pairs(art, replace(cfg, hook_layers=(2, 99)), model, tok, ())
+
+        # 2. Source-level When disambiguation preserves exact action counts and removes Hop-1 When->DIRECT conflict
+        eps = build_router_action_episodes(repeats=2, seed=97)
+        self.assertEqual(Counter(e.action for e in eps),
+                         {'DIRECT': 187, 'CLARIFY': 2, 'COUNT': 26, 'SEARCH': 56, 'WINDOW': 10})
+        self.assertEqual(
+            [e for e in eps if e.action == 'DIRECT' and e.receipt is None
+             and (e.question.startswith('When ') or '何时' in e.question)],
+            [],
+        )
+        sched = [e for e in eps if e.pair_id.startswith('episode-') and e.pair_id.endswith('-schedule')]
+        self.assertEqual({e.question for e in sched},
+                         {'会议排在哪个固定档期？', 'Which recurring slot is scheduled for the meeting?'})
+        self.assertTrue(all(e.action == 'DIRECT' for e in sched))
+
+    def test_plan0126_named_speaker_grouping_coref_reportage_and_single_authority_routing(self):
+        from rolling.hyper_bridge import ROLE_SUBJECTS, _ROLE_SUBJECTS, attach_d2l_compiler
+
+        self.assertIs(_ROLE_SUBJECTS, ROLE_SUBJECTS)
+        for bad_kw in (dict(session_key='major-hazards'), dict(lead_context_text='major-hazards'),
+                       dict(d2l_paired_text='major-hazards')):
+            with self.assertRaises(RuntimeError):
+                SlotMeta('d2', 'ctx_stream', 'm0', 1, 1, **bad_kw)
+
+        class _WordTok:
+            pad_token_id = 0
+            def __call__(self, text, add_special_tokens=False, return_offsets_mapping=True):
+                parts = list(re.finditer(r'\S+', text))
+                return dict(input_ids=[1 + (sum(ord(c) for c in m.group(0)) % 240) for m in parts],
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+
+        class _TraceClean:
+            device = torch.device('cpu')
+            tokenizer = _WordTok()
+            def __init__(self):
+                self.fwd_lens: list[int] = []
+            def model(self, input_ids, past_key_values=None, use_cache=False, output_hidden_states=False):
+                self.fwd_lens.append(int(input_ids.shape[1]))
+                return SimpleNamespace(hidden_states=tuple(torch.ones(*input_ids.shape, 24) for _ in range(12)))
+
+        z8, zf = torch.empty(0, dtype=torch.int8), torch.empty(0, dtype=torch.float32)
+        def _mk_slot(_taps, m: SlotMeta) -> SlotRecord:
+            return SlotRecord(m, torch.ones(4, 8), torch.zeros(64), z8, z8, zf, zf, zf,
+                              d2l_a_bf16=torch.ones(2, 2, 24, dtype=torch.bfloat16),
+                              d2l_b_bf16=torch.ones(2, 2, 24, dtype=torch.bfloat16))
+
+        # 1a. user/assistant stream is bit-identical across group_named_speakers=False/True with session_key populated
+        ua_turns = [
+            dict(turn_id=1, msg_id='u1', timestamp='2026-05-08T10:00:00Z', user_text='Draft spec.', assistant_text='Noted.'),
+            dict(turn_id=2, msg_id='u2', timestamp='2026-05-09T11:00:00Z', user_text='Final spec.', assistant_text='Done.'),
+        ]
+        p_off, _, r_off = ingest_context_turns(ua_turns, _TraceClean(), ContextSlotPool(), 0, _mk_slot,
+                                               chunk_tokens=64, tail_overlap_tokens=8, tap_layers=(2, 5, 8),
+                                               session_aligned=True, group_named_speakers=False)
+        p_on, _, r_on = ingest_context_turns(ua_turns, _TraceClean(), ContextSlotPool(), 0, _mk_slot,
+                                             chunk_tokens=64, tail_overlap_tokens=8, tap_layers=(2, 5, 8),
+                                             session_aligned=True, group_named_speakers=True)
+        self.assertEqual([s.meta for s in p_off.slots], [s.meta for s in p_on.slots])
+        self.assertEqual(r_off, r_on)
+        self.assertEqual([s.meta.session_key for s in p_on.slots], ['2026-05-08', '2026-05-09'])
+
+        # 1b. Group named speakers, preserve only adjacent questions, and pair each question with its reply.
+        d2l_seen: list[str] = []
+        net = HyperBridgeNet(24, 24, n_layers=12, tap_layers=(2, 5, 8), hook_layers=(6, 11),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=4)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.null_state[0] = 0.5
+            net.read_head.weight[:, 0] = 1.0
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+            net.lex_weight.fill_(4.0)
+            net.head_budget.bias.copy_(torch.tensor([0.70, 0.10, 0.10, 0.10]).log())
+        fs_stub = {f'layers.{l}.mlp.down_proj': (torch.ones(2, 24) * 0.25, torch.ones(2, 24) * 0.25) for l in (6, 11)}
+        compiler = SimpleNamespace(
+            merge_mode='gram_pro',
+            encode_unit=lambda txt: (d2l_seen.append(txt) or (fs_stub, {})),
+        )
+        art = attach_d2l_compiler(ProviderHyperArtifact(net), compiler)
+        self.assertEqual(art.d2l_merge_mode, 'gram_pro')
+        self.assertEqual(attach_d2l_compiler(ProviderHyperArtifact(net), compiler, merge_mode='sum').d2l_merge_mode,
+                         'sum')
+        named_turns = [
+            dict(turn_id=1, msg_id='n1', timestamp='2026-05-08', speaker_ref='Melanie',
+                 user_text='Iron Man is my favorite! I love jazz, but what do your nieces enjoy outdoors?', assistant_text=''),
+            dict(turn_id=2, msg_id='n2', timestamp='2026-05-08', speaker_ref='Caroline',
+                 user_text='They enjoy kayaking and stargazing.', assistant_text=''),
+            dict(turn_id=3, msg_id='n3', timestamp='2026-05-08', speaker_ref='Melanie',
+                 user_text='I painted a lavender sunrise. Which trail do you prefer?', assistant_text=''),
+            dict(turn_id=4, msg_id='n4', timestamp='2026-05-08', speaker_ref='Caroline',
+                 user_text='I prefer the lake trail.', assistant_text=''),
+        ]
+        tr_clean = _TraceClean()
+        p_grp, _, r_grp = ingest_context_turns(
+            named_turns, tr_clean, ContextSlotPool(), 0, lambda taps, m: encode_slot(taps, m, art),
+            chunk_tokens=480, tail_overlap_tokens=16, tap_layers=(2, 5, 8),
+            session_aligned=True, group_named_speakers=True,
+        )
+        self.assertEqual([(s.meta.subject_id, s.meta.session_key) for s in p_grp.slots],
+                         [('Melanie', '2026-05-08'), ('Caroline', '2026-05-08')])
+        # Zero cross-speaker tap bleed: each single-bucket speaker forward length equals its own token count (tail == ())
+        tok = _WordTok()
+        self.assertEqual(tr_clean.fwd_lens, [
+            sum(len(tok(f"[{t['timestamp']}] {speaker}: {t['user_text']}")['input_ids'])
+                for t in named_turns if t['speaker_ref'] == speaker) for speaker in ('Melanie', 'Caroline')])
+        car_meta = p_grp.slots[1].meta
+        q1, q2 = '[2026-05-08] Melanie: what do your nieces enjoy outdoors?', '[2026-05-08] Melanie: Which trail do you prefer?'
+        self.assertEqual(car_meta.lead_context_text, f'{q1}\n{q2}')
+        self.assertNotIn('Iron Man is my favorite!', car_meta.lead_context_text)
+        self.assertEqual(car_meta.d2l_paired_text,
+                         f'{q1}\n[2026-05-08] Caroline: They enjoy kayaking and stargazing.\n'
+                         f'{q2}\n[2026-05-08] Caroline: I prefer the lake trail.')
+        self.assertNotIn('Melanie:', car_meta.claim_text)
+        all_span_msgs = [sp[0] for _, spans in r_grp.source_spans for sp in spans]
+        self.assertEqual(sorted(all_span_msgs), ['n1:user_text', 'n2:user_text', 'n3:user_text', 'n4:user_text'])
+        self.assertEqual(d2l_seen[1], car_meta.d2l_paired_text)
+        merge_read = dict(records=tuple(p_grp.slots), head_weights=torch.ones(1),
+                          pi=torch.tensor([[0.55, 0.45]]))
+        from slot.units import merge_unit_deltas
+        with patch('slot.units.merge_unit_deltas', wraps=merge_unit_deltas) as merge:
+            merge_fn, merge_ids = prepare_active_slots(merge_read, art, torch.device('cpu'))
+        self.assertEqual(set(merge_ids), {slot.meta.slot_id for slot in p_grp.slots})
+        self.assertIsNotNone(merge_fn)
+        self.assertEqual(merge.call_args.kwargs, {'mode': 'gram_pro', 'gamma_spec': 1.05})
+        ctx_record = p_grp.slots[1]
+        ctx_read = dict(records=(ctx_record,), head_weights=torch.ones(1), pi=torch.ones(1, 1))
+        self.assertEqual(prepare_active_slots(ctx_read, art, torch.device('cpu'), receipt_sufficient=True),
+                         (None, ()))
+        kb_record = replace(p_grp.slots[0], meta=replace(p_grp.slots[0].meta, track='kb_omega'))
+        mixed_read = dict(records=(kb_record, ctx_record), head_weights=torch.ones(1),
+                          pi=torch.tensor([[0.55, 0.45]]))
+        mixed_fn, mixed_ids = prepare_active_slots(mixed_read, art, torch.device('cpu'), receipt_sufficient=True)
+        self.assertIsNotNone(mixed_fn)
+        self.assertEqual(set(mixed_ids), {kb_record.meta.slot_id, ctx_record.meta.slot_id})
+        # Multi-bucket same-speaker tail stays strictly within speaker (zero cross-speaker bleed) + near_budget exact
+        tr_mb = _TraceClean()
+        p_mb, near_mb, r_mb = ingest_context_turns(
+            named_turns, tr_mb, ContextSlotPool(), 2, _mk_slot,
+            chunk_tokens=10, tail_overlap_tokens=4, tap_layers=(2, 5, 8),
+            session_aligned=True, group_named_speakers=True,
+        )
+        self.assertEqual([s.meta.subject_id for s in p_mb.slots], ['Melanie', 'Melanie', 'Caroline', 'Caroline'])
+        self.assertEqual(tr_mb.fwd_lens[2], len(tok(p_mb.slots[2].meta.claim_text)['input_ids']))
+        self.assertEqual(r_mb.near_window_tokens, 2)
+        self.assertEqual(sum(len(t['token_ids']) for t in near_mb), 2)
+        p_b0, _, r_b0 = ingest_context_turns(
+            named_turns, _TraceClean(), ContextSlotPool(), 0, _mk_slot,
+            chunk_tokens=480, tail_overlap_tokens=0, tap_layers=(2, 5, 8),
+            session_aligned=True, group_named_speakers=True,
+        )
+        self.assertEqual([s.meta.slot_id for s in p_b0.slots], [s.meta.slot_id for s in p_grp.slots])
+        self.assertEqual(r_b0.source_spans, r_grp.source_spans)
+        # Negative reply blocks lead_context_text '?' inheritance
+        from rolling.hyper_bridge import _slot_speaker_term_docs
+        neg_meta = SlotMeta('neg', 'ctx_stream', 'mn', 1, 1, subject_id='Caroline',
+                            claim_text='[2026-05-08] Caroline: Nope, never tried it!',
+                            lead_context_text='[2026-05-08] Melanie: Have you ever tried skydiving?')
+        self.assertNotIn('skydiv', _slot_speaker_term_docs(neg_meta)[frozenset({'carolin'})])
+
+        # 2a. Pre-coarse cat5 lure hard-exclusion + lead_context_text Q->A hit
+        view_grp = DualTrackBankView(tuple(p_grp.slots), {}, {}, {}, -1)
+        rs_cat5 = net.forward_read(torch.ones(24), view_grp, query_text='What lavender sunrise did Caroline paint?')
+        self.assertEqual(rs_cat5['coarse_candidates'], ())
+        self.assertEqual(prepare_active_slots(rs_cat5, art, torch.device('cpu')), (None, ()))
+        rs_qa = net.forward_read(torch.ones(24), view_grp, query_text="What do Caroline's nieces enjoy outdoors?")
+        self.assertEqual(prepare_active_slots(rs_qa, art, torch.device('cpu'))[1], (car_meta.slot_id,))
+
+        # 2b. Third-party reportage preserved ("Alice: Bob rebuilt the titanium valve") while wrong-speaker lure returns NULL
+        def _rep_slot(sid, subj, text, skey, seq, key_vec):
+            m = SlotMeta(sid, 'ctx_stream', sid, seq + 1, seq + 1, (0, len(text)), seq,
+                         subject_id=subj, claim_text=text, session_key=skey)
+            return SlotRecord(m, key_vec.expand(4, 8).clone(), torch.zeros(64), z8, z8, zf, zf, zf,
+                              d2l_a_bf16=torch.ones(2, 2, 24, dtype=torch.bfloat16),
+                              d2l_b_bf16=torch.ones(2, 2, 24, dtype=torch.bfloat16))
+        with torch.no_grad():
+            net.query_proj.weight[:8, :8] = torch.eye(8)
+        k_match = torch.ones(8)
+        k_orth = torch.tensor([1., -1., 1., -1., 1., -1., 1., -1.])
+        rep_alice = _rep_slot('rep_a', 'Alice', '[2026-06-01] Alice: Bob rebuilt the titanium valve.', '2026-06-01', 0, k_match)
+        rep_bob = _rep_slot('rep_b', 'Bob', '[2026-06-01] Bob: I hiked by the canyon.', '2026-06-01', 1, k_orth)
+        rep_view = DualTrackBankView((rep_alice, rep_bob), {}, {}, {}, -1)
+        rs_rep_lex = net.forward_read(torch.ones(24), rep_view, query_text='What titanium valve did Bob rebuild?')
+        self.assertEqual(prepare_active_slots(rs_rep_lex, art, torch.device('cpu'))[1], ('rep_a',))
+        rs_rep_verb = net.forward_read(torch.ones(24), rep_view, query_text='What did Bob rebuild?')
+        self.assertNotIn('rep_a', rs_rep_verb['coarse_candidates'])
+        self.assertEqual(rs_rep_verb['coarse_candidates'], ('rep_b',))
+        rs_rep_lure = net.forward_read(torch.ones(24), rep_view, query_text='What titanium valve did Alice rebuild?')
+        self.assertEqual(prepare_active_slots(rs_rep_lure, art, torch.device('cpu')), (None, ()))
+        dyad_2p = (_rep_slot('d2a', 'Alice', '[2026-06-02] Alice: Your terrier Chestnut looks cheerful!', '2026-06-02', 0, k_match), rep_bob)
+        rs_2p = net.forward_read(torch.ones(24), DualTrackBankView(dyad_2p, {}, {}, {}, -1), query_text="What is Bob's terrier named?")
+        self.assertEqual(prepare_active_slots(rs_2p, art, torch.device('cpu'))[1], ('d2a',))
+
+        # 2c. Single-session stays focused (K <= 2) while 3 cross-session "camped" slots activate via head_weights @ pi
+        #     alone and match RouteAudit.pi_weights 100%
+        with torch.no_grad():
+            net.query_proj.weight.zero_()
+            net.null_state.zero_()
+        same_sess = (
+            _rep_slot('ss0', 'Tessa', '[2026-04-01] Tessa: We camped at Ferncliff Ridge by the cedar waterfall.', '2026-04-01', 0, k_match),
+            _rep_slot('ss1', 'Tessa', '[2026-04-01] Tessa: Packed tents and lantern before our camp trip notes.', '2026-04-01', 1, k_match),
+            _rep_slot('ss2', 'Tessa', '[2026-04-01] Tessa: Cooked soup near camp before dusk notes notes.', '2026-04-01', 2, k_match),
+            _rep_slot('ss3', 'Gavin', '[2026-04-01] Gavin: Read a book indoors.', '2026-04-01', 3, k_match),
+        )
+        rs_single = net.forward_read(torch.ones(24), DualTrackBankView(same_sess, {}, {}, {}, -1),
+                                     query_text='Where has Tessa camped by the waterfall?')
+        self.assertLessEqual(len(prepare_active_slots(rs_single, art, torch.device('cpu'))[1]), 2)
+
+        cross_sess = (
+            _rep_slot('cs0', 'Tessa', '[2026-04-01] Tessa: We camped at Ferncliff Ridge.', '2026-04-01', 0, k_match),
+            _rep_slot('cs1', 'Tessa', '[2026-06-01] Tessa: We camped at Mirror Fjord.', '2026-06-01', 1, k_match),
+            _rep_slot('cs2', 'Tessa', '[2026-08-01] Tessa: We camped at Aspen Hollow.', '2026-08-01', 2, k_match),
+            _rep_slot('cs3', 'Gavin', '[2026-09-01] Gavin: We camped at Cedar Flats.', '2026-09-01', 3, k_match),
+        )
+        cross_view = DualTrackBankView(cross_sess, {}, {}, {}, -1)
+        rs_cross = net.forward_read(torch.ones(24), cross_view, query_text='Where has Tessa camped?')
+        self.assertNotIn('cs3', rs_cross['coarse_candidates'])
+        _, chosen_cross = prepare_active_slots(rs_cross, art, torch.device('cpu'))
+        _, _, audit_cross = route_and_act(torch.ones(24), torch.ones(1, 1, 24), cross_view, 'current_norm', art, read_state=rs_cross)
+        self.assertEqual(set(chosen_cross), {'cs0', 'cs1', 'cs2'})
+        self.assertEqual(audit_cross.selected_ids, chosen_cross)
+        mix_expected = (rs_cross['head_weights'] @ rs_cross['pi']).detach().tolist()
+        for rec, w_exp in zip(rs_cross['records'], mix_expected, strict=True):
+            self.assertAlmostEqual(audit_cross.pi_weights[rec.meta.slot_id], w_exp, places=6)
+
+    def test_plan0125_compound_mask_zero_release_checkpoint_idempotence_and_strict_eval(self):
+        from torch.nn import functional as F
+        from torch.utils.checkpoint import checkpoint
+        from rolling.hyper_bridge import equivariant_slot_delta
+        from rolling.hyper_train import (
+            HyperTrainConfig, SyntheticEpisode, _chunk_truth_span_mask, build_dev_pairs, build_training_worlds,
+            eval_hyperbridge_dev_pairs,
+        )
+
+        # 1. Compound-identifier (span_mask, begin_mask) preserves all internal -_./:%# connectors & onset-only begin
+        class _ConnTok:
+            is_fast = True
+            def __call__(self, text, **kw):
+                parts = list(re.finditer(r' ?[A-Za-z0-9]+|[-_./:%#]|.', text))
+                return dict(input_ids=[1 + (sum(ord(c) for c in m.group(0)) % 250) for m in parts],
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+            def decode(self, ids, **kw):
+                return ''
+
+        ctok = _ConnTok()
+        for chunk, truth in (
+            ('Tag is VTX-310_r1/v2.1.', 'VTX-310_r1/v2.1'),
+            ('Rate is 42.5%.', '42.5%'),
+            ('Sig is SIG:10#m3_b1.', 'SIG:10#m3_b1'),
+        ):
+            enc = ctok(chunk, add_special_tokens=False, return_offsets_mapping=True)
+            smask, bmask, *_ = _chunk_truth_span_mask(ctok, chunk, truth, len(enc['input_ids']), True)
+            c0, c1 = chunk.index(truth), chunk.index(truth) + len(truth)
+            want = [i for i, (a, b) in enumerate(enc['offset_mapping']) if b > a and b > c0 and a < c1]
+            self.assertGreaterEqual(len(want), 4)
+            self.assertEqual([i for i, v in enumerate(smask.tolist()) if v > 0.5], want)
+            self.assertEqual([i for i, v in enumerate(bmask.tolist()) if v > 0.5], [want[0]])
+        z_s, z_b, *_ = _chunk_truth_span_mask(ctok, 'Tag is VTX-310_r1/v2.1.', 'VTX-310_r1/v2.1', 8, False)
+        self.assertEqual((float(z_s.sum()), float(z_b.sum())), (0.0, 0.0))
+
+        # 2. END_SPAN zero-injection release, tightened 0.10 phi_ar_delta, and no dead beta_eos/e_eos
+        torch.manual_seed(125)
+        net = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2)
+        self.assertFalse(hasattr(net, 'beta_eos'))
+        self.assertFalse(hasattr(net, 'e_eos'))
+        self.assertFalse(hasattr(net, 'u_ortho'))
+        with torch.no_grad():
+            net.phi_ar_delta.fill_(10.0)
+        phi_eff = net.effective_phi_ar(net.phi_ar)
+        phi_want = F.normalize(net.phi_ar + 0.10 * torch.tanh(net.phi_ar_delta), dim=-1)
+        torch.testing.assert_close(phi_eff, phi_want, atol=1e-6, rtol=1e-6)
+        with torch.no_grad():
+            net.next_salience.weight.zero_()
+            net.next_salience.bias.fill_(-12.0)
+            net.next_salience.weight[0, 0] = 24.0
+        taps = {1: torch.zeros(5, 16), 3: torch.zeros(5, 16)}
+        with torch.no_grad():
+            net.eq_pos_emb.zero_()
+            net.eq_bi_conv.weight.zero_()
+            net.eq_bi_conv.bias.zero_()
+            net.eq_bi_attn.in_proj_weight.zero_()
+            net.eq_bi_attn.in_proj_bias.zero_()
+            net.eq_bi_attn.out_proj.weight.zero_()
+            net.eq_bi_attn.out_proj.bias.zero_()
+            net.tok_cond.weight.zero_()
+            net.tok_cond.bias.zero_()
+            net.tap_proj['1'].weight.zero_()
+            net.tap_proj['1'].bias.zero_()
+            net.tap_proj['3'].weight.zero_()
+            net.tap_proj['3'].bias.zero_()
+            net.tap_proj['1'].weight[0, 0] = 4.0
+            net.tap_proj['3'].weight[0, 0] = 4.0
+            taps[1][1:3, 0] = 1.0
+            taps[3][1:3, 0] = 1.0
+        e_tok = F.normalize(torch.randn(5, 16), dim=-1)
+        dp_top = torch.randn(5, 24)
+        enc_r = net.encode_chunk_equivariant(taps, SlotMeta('r0', 'ctx_stream', 'm0', 1, 1, (0, 5), 0), e_tok, dp_top)
+        self.assertIn('s_begin', enc_r)
+        # The value span ends at token 2 even though later nonsalient content remains in the slot.
+        torch.testing.assert_close(enc_r['s_next'][1:3], torch.ones(2), atol=1e-6, rtol=0)
+        self.assertEqual(float(enc_r['ar_next'][2].detach().abs().max()), 0.0)
+        torch.testing.assert_close(enc_r['ar_keys'][2].detach().norm(), torch.ones(()), atol=1e-6, rtol=0)
+        # The terminal shift sentinel also leaves the final chunk continuation at exact zero.
+        self.assertEqual(float(enc_r['ar_next'][-1].detach().abs().max()), 0.0)
+
+        # 3. torch.utils.checkpoint bit-exact forward/backward idempotence + lex_enabled=False isolation
+        torch.manual_seed(126)
+        net_cp = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                                rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2)
+        x_in = torch.randn(1, 4, 24, requires_grad=True)
+        p_t, q_t, g_t = torch.randn(4, 2), torch.randn(4, 2), torch.randn(2)
+        v_lex, v_ctx = torch.randn(2, 16), torch.randn(2, 16)
+        eq_q, eq_gl, eq_gc = torch.randn(2, 4, 2), torch.randn(2, 2), torch.randn(2, 2)
+        ar_k, ar_n = torch.randn(5, net_cp.d_ar), torch.randn(5, 16)
+        for pos_i in (0, 1):
+            for lex_flag in (True, False):
+                def _run(xin, _pos=pos_i, _lex=lex_flag):
+                    return equivariant_slot_delta(
+                        net_cp, _pos, xin, p=p_t, q=q_t, g=g_t, v_lex=v_lex, v_ctx=v_ctx,
+                        eq_q=eq_q, eq_g_lex=eq_gl, eq_g_ctx=eq_gc, ar_keys=ar_k, ar_next=ar_n,
+                        lex_enabled=_lex,
+                    )
+                x1 = x_in.detach().clone().requires_grad_(True)
+                net_cp.zero_grad(set_to_none=True)
+                y1 = _run(x1)
+                y1.square().sum().backward()
+                gx1 = x1.grad.detach().clone()
+                gp1 = {n: None if p.grad is None else p.grad.detach().clone() for n, p in net_cp.named_parameters()}
+                x2 = x_in.detach().clone().requires_grad_(True)
+                net_cp.zero_grad(set_to_none=True)
+                y2 = checkpoint(_run, x2, use_reentrant=False)
+                y2.square().sum().backward()
+                self.assertTrue(torch.equal(y1.detach(), y2.detach()))
+                self.assertTrue(torch.equal(gx1, x2.grad.detach()))
+                for n, p in net_cp.named_parameters():
+                    if gp1[n] is None:
+                        self.assertIsNone(p.grad)
+                    else:
+                        self.assertTrue(torch.equal(gp1[n], p.grad.detach()))
+        with torch.no_grad():
+            y_nolex_a = equivariant_slot_delta(
+                net_cp, 1, x_in.detach(), p=p_t, q=q_t, g=g_t, v_lex=v_lex, v_ctx=v_ctx,
+                eq_q=eq_q, eq_g_lex=eq_gl, eq_g_ctx=eq_gc, ar_keys=ar_k, ar_next=ar_n, lex_enabled=False,
+            )
+            y_nolex_b = equivariant_slot_delta(
+                net_cp, 1, x_in.detach(), p=p_t, q=q_t, g=g_t, v_lex=v_lex * 100.0, v_ctx=v_ctx,
+                eq_q=eq_q, eq_g_lex=eq_gl, eq_g_ctx=eq_gc, ar_keys=ar_k, ar_next=ar_n * 100.0, lex_enabled=False,
+            )
+            y_lex_on = equivariant_slot_delta(
+                net_cp, 1, x_in.detach(), p=p_t, q=q_t, g=g_t, v_lex=v_lex * 100.0, v_ctx=v_ctx,
+                eq_q=eq_q, eq_g_lex=eq_gl, eq_g_ctx=eq_gc, ar_keys=ar_k, ar_next=ar_n * 100.0, lex_enabled=True,
+            )
+        self.assertTrue(torch.equal(y_nolex_a, y_nolex_b))
+        self.assertFalse(torch.equal(y_nolex_a, y_lex_on))
+
+        # 4. Strict eval_hyperbridge_dev_pairs rejects repeated output "6101 6101" & records avg_first_div_step
+        class _ScriptTok(TinyTokenizer):
+            is_fast, eos_token_id = True, 0
+            def encode(self, text, **kw):
+                return [1 + (ord(c) % 250) for c in str(text)] or [1]
+            def decode(self, ids, **kw):
+                return ''.join(chr(int(i) - 1) for i in ids if int(i) > 0)
+            def __call__(self, text, **kw):
+                return dict(input_ids=self.encode(text), offset_mapping=[(i, i + 1) for i in range(len(text))])
+
+        class _ScriptLM(TinyQwen):
+            def __init__(self, tok, replies):
+                super().__init__()
+                self.model.layers = nn.ModuleList(list(self.model.layers)[:4])
+                self.lm_head = nn.Linear(64, 256)
+                with torch.no_grad():
+                    self.lm_head.weight.zero_()
+                    self.lm_head.bias.zero_()
+                    self.lm_head.bias[tok.encode('6')[0]] = 1.
+                self._tok = tok
+                self._replies = list(replies)
+            def forward(self, input_ids, attention_mask=None, **kw):
+                return super().forward(input_ids, **kw)
+            def generate(self, input_ids, max_new_tokens=24, **kw):
+                self._last_max_new = max_new_tokens
+                reply = self._replies.pop(0)
+                tail = self._tok.encode(reply) + [0]
+                return torch.cat((input_ids, torch.tensor([tail], dtype=input_ids.dtype)), dim=1)
+
+        s_tok = _ScriptTok()
+        ep_a = SyntheticEpisode('p125-strict', 'A', 'KB_OMEGA', ('Unit alpha port is 6101.',), 'Port?', '6101', '6102', (0,))
+        ep_b = SyntheticEpisode('p125-strict', 'B', 'KB_OMEGA', ('Unit alpha port is 6102.',), 'Port?', '6102', '6101', (0,))
+        net_ev = HyperBridgeNet(64, 128, n_layers=4, tap_layers=(0, 1), hook_layers=(2, 3),
+                                rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2).eval()
+        art_ev = ProviderHyperArtifact(net_ev)
+        cfg_ev = HyperTrainConfig(hook_layers=(2, 3), tap_layers=(0, 1), output_dir=Path('.'),
+                                  rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2)
+        lm_repeat = _ScriptLM(s_tok, ['6101 6101', '6102']).eval()
+        row_rep, _ = eval_hyperbridge_dev_pairs(art_ev, cfg_ev, lm_repeat, s_tok, (ep_a, ep_b))
+        self.assertEqual(lm_repeat._last_max_new, 24)
+        self.assertEqual(row_rep['free_CF_PairAcc'], 0.0)
+        self.assertEqual(row_rep['free_world_exact_acc'], 0.5)
+        self.assertEqual((row_rep['tf_step0_acc'], row_rep['tf_step1plus_acc']), (1., 0.))
+        self.assertEqual(row_rep['first_div_hist'], {'4': 1, 'exact': 1})
+        self.assertEqual([(s['world'], s['truth'], s['generation']) for s in row_rep['sample_generations']],
+                         [('A', '6101', '6101 6101'), ('B', '6102', '6102')])
+        self.assertEqual(row_rep['avg_first_div_step'], 4.0)
+        lm_exact = _ScriptLM(s_tok, ['6101', '6102']).eval()
+        row_ex, _ = eval_hyperbridge_dev_pairs(art_ev, cfg_ev, lm_exact, s_tok, (ep_a, ep_b))
+        self.assertEqual(row_ex['free_CF_PairAcc'], 1.0)
+        self.assertEqual(row_ex['avg_first_div_step'], 4.0)
+
+        # 5. Synthetic multi-segment identifier & bilingual causal episodes exist and pass isolation
+        worlds = build_training_worlds(repeats=1)
+        val, dev = build_dev_pairs('val'), build_dev_pairs('dev')
+        self.assertEqual(len({ep.pair_id for ep in val}), 16)
+        self.assertTrue({ep.question for ep in val}.isdisjoint(ep.question for ep in dev))
+        self.assertTrue({ep.question for ep in worlds}.isdisjoint(ep.question for ep in (*val, *dev)))
+        self.assertTrue(any(ep.truth.startswith('正式规定值是 ') for ep in worlds))
+        self.assertTrue(any(ep.truth.startswith('The approved value is ') for ep in worlds))
+        compound = [e for e in worlds if '-compound-' in e.pair_id]
+        causal = [e for e in worlds if '-causal-' in e.pair_id]
+        self.assertEqual(len(compound), 6)
+        self.assertEqual(len(causal), 4)
+        joined_truth = ''.join(e.truth for e in compound)
+        for ch in '-_./:%#':
+            self.assertIn(ch, joined_truth)
+
+    def test_plan0127_joint_null_start_continue_and_zero_shot_projection(self):
+        from torch.nn import functional as F
+        from rolling.hyper_bridge import equivariant_slot_delta
+
+        torch.manual_seed(127)
+        net = HyperBridgeNet(8, 8, n_layers=2, tap_layers=(0, 1), hook_layers=(1,),
+                             rank_shared=2, rank_slot=1, key_dim=4, d_model=4, read_heads=1)
+        with torch.no_grad():
+            net.u.zero_()
+            net.v.zero_()
+            net.temp_ar.fill_(30.0)
+            net.tau_ar.fill_(0.18)
+
+        x = torch.randn(1, 8)
+        x_hat = x / x.square().mean(dim=-1, keepdim=True).clamp_min(1e-8).sqrt()
+        with torch.no_grad():
+            net.u[0, 0].copy_(F.normalize(x_hat[0], dim=0))
+        p, q, g = torch.zeros(2, 1), torch.zeros(2, 1), torch.zeros(1)
+        v_lex, v_ctx = torch.full((1, 8), 2.0), torch.ones(1, 8)
+        eq_q = torch.zeros(1, 2, 1)
+        eq_q[0, 0, 0] = 1.0
+        eq_g_lex, eq_g_ctx = torch.ones(1, 1), torch.zeros(1, 1)
+        phi = net.effective_phi_ar(x)
+        q_ar = F.normalize(x_hat @ phi.T, dim=-1)
+
+        def apply(key, next_value, bias, *, lex_enabled=True):
+            with torch.no_grad():
+                net.start_bias.fill_(bias)
+            aux = []
+            result = equivariant_slot_delta(
+                net, 0, x, p=p, q=q, g=g, v_lex=v_lex, v_ctx=v_ctx, eq_q=eq_q,
+                eq_g_lex=eq_g_lex, eq_g_ctx=eq_g_ctx, ar_keys=key, ar_next=next_value,
+                lex_enabled=lex_enabled, aux_out=aux,
+            )
+            return result, aux[0]['ar_logits']
+
+        null_delta, null_logits = apply(torch.zeros(1, net.d_ar), torch.ones(1, 8), -10.0)
+        self.assertEqual(int(null_logits.argmax(dim=-1)[0]), 0)
+        torch.testing.assert_close(null_delta, torch.zeros_like(null_delta), atol=1e-7, rtol=0)
+
+        start_delta, start_logits = apply(torch.zeros(1, net.d_ar), torch.zeros(1, 8), 10.0)
+        self.assertEqual(int(start_logits.argmax(dim=-1)[0]), 1)
+        self.assertGreater(float(start_delta.detach().norm()), 0.0)
+
+        continue_delta, continue_logits = apply(q_ar.detach(), torch.full((1, 8), 3.0), -10.0)
+        self.assertEqual(int(continue_logits.argmax(dim=-1)[0]), 2)
+        self.assertGreater(float(continue_delta.detach().norm()), 0.0)
+        torch.testing.assert_close(continue_logits[0, 2] / net.temp_ar, torch.ones(()), atol=1e-5, rtol=0)
+
+        dropped_delta, dropped_logits = apply(q_ar.detach(), torch.full((1, 8), 3.0), -10.0,
+                                               lex_enabled=False)
+        torch.testing.assert_close(dropped_delta, torch.zeros_like(dropped_delta), atol=1e-7, rtol=0)
+        torch.testing.assert_close(dropped_logits, continue_logits)
+
+        taps = {0: torch.randn(2, 8), 1: torch.randn(2, 8)}
+        e_tok, dp_top = torch.randn(2, 8), torch.randn(2, 8)
+        encoded = net.encode_chunk_equivariant(
+            taps, SlotMeta('p127', 'ctx_stream', 'm127', 1, 1), e_tok, dp_top,
+        )
+        dp_hat = dp_top / dp_top.square().mean(dim=-1, keepdim=True).clamp_min(1e-8).sqrt()
+        expected_keys = F.normalize(dp_hat @ net.effective_phi_ar(dp_hat).T, dim=-1)
+        encoded_key = encoded['ar_keys'][-1:].detach()
+        torch.testing.assert_close(encoded_key[0], expected_keys[-1], atol=1e-6, rtol=1e-6)
+        unseen_query = torch.randn(1, 8)
+        unseen_hat = unseen_query / unseen_query.square().mean(dim=-1, keepdim=True).clamp_min(1e-8).sqrt()
+        expected_query = F.normalize(unseen_hat @ net.effective_phi_ar(unseen_query).T, dim=-1)
+        unseen_aux = []
+        equivariant_slot_delta(
+            net, 0, unseen_query, p=p, q=q, g=g, v_lex=v_lex, v_ctx=v_ctx, eq_q=eq_q,
+            eq_g_lex=eq_g_lex, eq_g_ctx=eq_g_ctx, ar_keys=encoded_key,
+            ar_next=torch.full((1, 8), 3.0), aux_out=unseen_aux,
+        )
+        expected_cosine = expected_query @ encoded_key.T
+        torch.testing.assert_close(
+            unseen_aux[0]['ar_logits'][0, 2] / net.temp_ar, expected_cosine[0, 0], atol=1e-6, rtol=1e-6,
+        )
+
+
+class Plan0127ReaderSearchContracts(unittest.TestCase):
+    @torch.no_grad()
+    def test_plan0133_two_step_antirepeat_worst_token_greedy_and_steps_b_default(self):
+        from rolling.hyper_train import _val_selection_score, training_objective
+
+        net = HyperBridgeNet(8, 8, n_layers=2, tap_layers=(0,), hook_layers=(1,), rank_shared=2,
+                             rank_slot=1, key_dim=4, d_model=4, read_heads=1)
+        net.next_salience.weight.zero_()
+        net.next_salience.bias.fill_(20.)
+        basis = torch.eye(4, 8)
+        meta = SlotMeta('p133', 'ctx_stream', 'm0', 1, 1)
+        for ids in ([0, 1, 2, 3], [0, 1, 0], [0, 1, 1]):
+            with self.subTest(span=ids):
+                tokens = basis[ids]
+                encoded = net.encode_chunk_equivariant({0: tokens}, meta, tokens, tokens)
+                transition = encoded['ar_next'][1]
+                self.assertGreater(float(transition @ tokens[2]), 1.0)
+                if len(ids) == 4:
+                    self.assertLessEqual(float(transition @ tokens[1]), -0.7)
+                    self.assertLessEqual(float(transition @ tokens[0]), -0.25)
+
+        targets = torch.zeros(6, dtype=torch.long)
+        teacher = (targets[:, None], torch.zeros(6, 1), torch.zeros(6))
+        labels = dict(action=0, read_target=None, coarse_positive=(), override=torch.tensor([-1]), span=None)
+        logits = torch.tensor([[2., 0.]]).repeat(6, 1)
+        greedy = []
+        for target_logit in (0., 2.):
+            logits[-1, 0] = target_logit
+            _, terms = training_objective(logits, targets, teacher, dict(action=torch.zeros(5)), labels)
+            greedy.append(float(terms['greedy']))
+        self.assertGreater(greedy[0] - greedy[1], 1.5 / len(targets))
+        early = dict(CF_PairAcc=1.0, free_CF_PairAcc=0.4375, free_world_exact_acc=0.59375,
+                     tf_step1plus_acc=0.88, mean_margin=26.7)
+        later = dict(CF_PairAcc=1.0, free_CF_PairAcc=0.4375, free_world_exact_acc=0.75,
+                     tf_step1plus_acc=0.94, mean_margin=31.2)
+        self.assertGreater(_val_selection_score(later), _val_selection_score(early))
+
+    def test_search_intent_and_speaker_cleaning(self):
+        from rolling.hyper_bridge import ACTION_NAMES, HyperBridgeNet, ProviderHyperArtifact, predict_action
+
+        net = HyperBridgeNet(8, 16, n_layers=4, tap_layers=(0,), hook_layers=(2,), rank_shared=2,
+                             rank_slot=1, key_dim=4, d_model=8, read_heads=2)
+        with torch.no_grad():
+            for parameter in net.parameters():
+                parameter.zero_()
+            net.action_head.bias[ACTION_NAMES.index('SEARCH')] = 10.0
+        artifact = ProviderHyperArtifact(net)
+
+        class Tokenizer:
+            def decode(self, ids):
+                if ids and int(ids[0]) == 3:
+                    return '  “Mini Cooper”?!  '
+                return '小明' if ids and int(ids[0]) == 2 else 'Alice'
+
+        def predict(query, token=1, speakers=('Alice',)):
+            return predict_action(
+                torch.zeros(8), artifact, user_token_hiddens=torch.zeros(1, 8), user_tokens=[token],
+                tokenizer=Tokenizer(), query_text=query, seen_speakers=speakers,
+            )
+
+        self.assertEqual(predict('Tell me about Alice violin').action, 'DIRECT')
+        quoted = predict('Please quote “Mini Cooper” from Alice.', speakers=iter(('Alice',)))
+        self.assertEqual(quoted.action, 'SEARCH')
+        self.assertEqual(quoted.phrase, 'Mini Cooper')
+        self.assertEqual(predict('Please quote “Alice”.').action, 'DIRECT')
+        self.assertEqual(predict('When did Alice play the violin?', speakers=('Alice Chen',)).phrase, 'play violin')
+        self.assertEqual(predict("What's Alice's violin?").action, 'DIRECT')
+        self.assertEqual(predict('How many did Alice say?').action, 'DIRECT')
+        self.assertEqual(predict('小明什么时候？', token=2, speakers=('小明',)).action, 'DIRECT')
+        self.assertEqual(predict('之前跟我讲过小明？', token=2, speakers=('小明',)).action, 'DIRECT')
+
+        with torch.no_grad():
+            net.time_head.bias[1] = 10.0
+        self.assertEqual(predict('Tell me about Alice violin').action, 'SEARCH')
+        with torch.no_grad():
+            net.action_head.bias.zero_()
+            net.action_head.bias[ACTION_NAMES.index('COUNT')] = 10.0
+        counted = predict('How many did Alice say?', token=3)
+        self.assertEqual(counted.action, 'COUNT')
+        self.assertEqual(counted.phrase, 'Mini Cooper')
+        for invalid in ('Alice', b'Alice', None, ('Alice', 2)):
+            with self.assertRaisesRegex(TypeError, 'seen_speakers must be a collection of strings'):
+                predict_action(torch.zeros(8), artifact, seen_speakers=invalid)
+
+    def test_clause_speaker_selection_and_missing_topical_anchor(self):
+        from rolling.hyper_bridge import HyperBridgeNet, SlotMeta, SlotRecord
+
+        net = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1,), hook_layers=(2,), rank_shared=2,
+                             rank_slot=1, key_dim=8, d_model=8, read_heads=2)
+        with torch.no_grad():
+            for parameter in net.parameters():
+                parameter.zero_()
+            net.lex_weight.fill_(4.0)
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+        empty_q8 = torch.zeros(1, 2, 1, dtype=torch.int8)
+        unit_scale = torch.ones(1, 1, 1)
+
+        def record(slot_id, subject, claim, order):
+            meta = SlotMeta(slot_id, 'ctx_stream', slot_id, order + 1, order + 1, seq_order=order,
+                            subject_id=subject, claim_text=claim, session_key=f'session-{order}')
+            return SlotRecord(meta, torch.ones(4, 8), torch.zeros(64), empty_q8, empty_q8,
+                              unit_scale, unit_scale, torch.ones(1, 1))
+
+        slots = (
+            record('alice', 'Alice', '[2026-01-01] Alice: I love your violin, but I play the cello.', 0),
+            record('bob', 'Bob', '[2026-01-01] Bob: I play piano.', 1),
+        )
+        view = DualTrackBankView(slots, {}, {}, {}, -1)
+        bob_violin = net.forward_read(torch.ones(16), view, query_text='Bob violin')
+        self.assertIn('alice', bob_violin['coarse_candidates'])
+        self.assertEqual(net.forward_read(torch.ones(16), view, query_text='Alice cello')['coarse_candidates'], ('alice',))
+        self.assertEqual(net.forward_read(torch.ones(16), view, query_text='Alice violin')['coarse_candidates'], ())
+        self.assertIn('alice', net.forward_read(torch.ones(16), view, query_text='Alice zebra')['coarse_candidates'])
+
+        question_slots = (
+            record('question', 'Alice', '[2026-01-01] Alice: Do you play cello and violin?', 0),
+            slots[1],
+        )
+        question_read = net.forward_read(
+            torch.ones(16), DualTrackBankView(question_slots, {}, {}, {}, -1), query_text='Bob cello',
+        )
+        self.assertEqual(question_read['coarse_candidates'], ('bob',))
+
+        bilingual_slots = (
+            record('alice_cn', 'Alice', '[2026-01-01] Alice: 我喜欢你的吉他，而且我弹钢琴。', 0),
+            record('bob_cn', 'Bob', '[2026-01-01] Bob: 我听摇滚乐。', 1),
+        )
+        bilingual_view = DualTrackBankView(bilingual_slots, {}, {}, {}, -1)
+        self.assertEqual(
+            net.forward_read(torch.ones(16), bilingual_view, query_text='Alice 吉他')['coarse_candidates'], (),
+        )
+        self.assertIn(
+            'alice_cn', net.forward_read(torch.ones(16), bilingual_view, query_text='Bob 吉他')['coarse_candidates'],
+        )
+
+    def test_plan0129_smooth_subthreshold_span_end_and_stateless_start_q(self):
+        from torch.nn import functional as F
+        from rolling.hyper_bridge import equivariant_slot_delta
+
+        net = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2)
+        with torch.no_grad():
+            for mod in (net.tap_proj['1'], net.tap_proj['3'], net.eq_bi_conv, net.tok_cond):
+                for p in mod.parameters():
+                    p.zero_()
+            for p in net.eq_bi_attn.parameters():
+                p.zero_()
+            net.eq_pos_emb.copy_(torch.eye(16, 16).repeat(16, 1))
+            net.next_salience.bias.zero_()
+            net.next_salience.weight.zero_()
+            # Raw logits [3.0, 2.5, -0.32, -4.0] after _rms_norm (scale=4 on 16-dim one-hot) -> sigmoid ~ [0.953, 0.924, 0.421, 0.018]
+            for idx, logit_val in enumerate((3.0, 2.5, -0.32, -4.0)):
+                net.next_salience.weight[0, idx] = logit_val * 0.25
+        taps = {1: torch.ones(4, 16), 3: torch.ones(4, 16)}
+        e_tok = torch.eye(4, 16)
+        dp_top = torch.randn(4, 24)
+        enc = net.encode_chunk_equivariant(
+            taps, SlotMeta('p129', 'ctx_stream', 'm0', 1, 1, (0, 10), 0, claim_text='port 657,'), e_tok, dp_top,
+        )
+        s_n = enc['s_next'].detach()
+        self.assertGreater(float(s_n[1]), 0.80)
+        self.assertGreater(float(s_n[2]), 0.25)
+        self.assertLess(float(s_n[2]), 0.49)
+        self.assertLess(float(s_n[3]), 0.05)
+        # Token 1 ('5') must preserve transition toward sub-threshold final digit token 2 ('7')
+        self.assertGreater(float(enc['ar_next'][1].detach().norm()), 0.25)
+        self.assertGreater(float(F.cosine_similarity(enc['ar_next'][1].detach(), e_tok[2], dim=0)), 0.85)
+        # Final digit token 2 ('7') must keep active release key (>0.99) and exact zero ar_next release,
+        # while post-span punctuation token 3 (',') stays suppressed (<0.02)
+        self.assertGreater(float(enc['ar_keys'][2].detach().norm()), 0.99)
+        self.assertAlmostEqual(float(enc['ar_next'][2].detach().norm()), 0.0, places=6)
+        self.assertLess(float(enc['ar_keys'][3].detach().norm()), 0.02)
+
+        # Stateless start_q separates onset pre-activation from continuation pre-activation
+        with torch.no_grad():
+            net.start_q.weight.zero_()
+            net.start_q.weight[0, 0] = 8.0
+            net.start_bias.fill_(-0.15)
+            net.tau_ar.fill_(0.28)
+        x_pair = torch.zeros(1, 2, 24)
+        x_pair[0, 0, 0] = 5.0
+        x_pair[0, 1, 0] = -5.0
+        aux_pair, aux_last = [], []
+        out_pair = equivariant_slot_delta(
+            net, 1, x_pair, p=torch.zeros(4, 2), q=torch.zeros(4, 2), g=torch.zeros(2),
+            v_lex=e_tok[:2], v_ctx=torch.zeros(2, 16), eq_q=torch.zeros(2, 4, 2),
+            eq_g_lex=torch.zeros(2, 2), eq_g_ctx=torch.zeros(2, 2),
+            ar_keys=torch.zeros(4, net.d_ar), ar_next=torch.zeros(4, 16), aux_out=aux_pair,
+        )
+        out_last = equivariant_slot_delta(
+            net, 1, x_pair[:, 1:, :], p=torch.zeros(4, 2), q=torch.zeros(4, 2), g=torch.zeros(2),
+            v_lex=e_tok[:2], v_ctx=torch.zeros(2, 16), eq_q=torch.zeros(2, 4, 2),
+            eq_g_lex=torch.zeros(2, 2), eq_g_ctx=torch.zeros(2, 2),
+            ar_keys=torch.zeros(4, net.d_ar), ar_next=torch.zeros(4, 16), aux_out=aux_last,
+        )
+        logits_pair = aux_pair[0]['ar_logits'][0]
+        self.assertGreater(float(logits_pair[0, 1]), float(logits_pair[0, 0]))
+        self.assertGreater(float(logits_pair[1, 0]), float(logits_pair[1, 1]))
+        torch.testing.assert_close(out_pair[:, 1:, :], out_last, atol=1e-5, rtol=1e-5)
+
+    def test_plan0135_bounded_base_lead_anchor_multifact_and_null_supervision(self):
+        from time import perf_counter
+        from torch.nn import functional as F
+        from rolling.hyper_bridge import equivariant_slot_delta
+        from rolling.hyper_train import (
+            HyperTrainConfig, SyntheticEpisode, _train_single_core, build_training_worlds,
+            cache_training_episodes, training_objective,
+        )
+
+        # 1. Spectrally capped base_op (via thin_qr_cap_operator <= sqrt(d_in / R) * gamma * rms_x) and exact 0.0 at zero
+        torch.manual_seed(135)
+        net = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=2, gamma=1.0)
+        x = torch.randn(1, 3, 24)
+        rms_x = x.square().mean(dim=-1, keepdim=True).clamp_min(1e-8).sqrt()
+        p, q, g = torch.randn(4, 2), torch.randn(4, 2), torch.randn(2)
+        g_cap, _ = thin_qr_cap_operator(net.u[0], net.v[0], p * 1e4, q * 1e4, g * 1e4, net.gamma)
+        z_v, z_q, z_g = torch.zeros(2, 16), torch.zeros(2, 4, 2), torch.zeros(2, 2)
+        z_k, z_n = torch.zeros(4, net.d_ar), torch.zeros(4, 16)
+        with torch.no_grad():
+            y_big = equivariant_slot_delta(
+                net, 0, x, p=p * 1e4, q=q * 1e4, g=g_cap, v_lex=z_v, v_ctx=z_v,
+                eq_q=z_q, eq_g_lex=z_g, eq_g_ctx=z_g, ar_keys=z_k, ar_next=z_n,
+            )
+            y_zero = equivariant_slot_delta(
+                net, 0, x, p=torch.zeros_like(p), q=torch.zeros_like(q), g=torch.zeros_like(g),
+                v_lex=z_v, v_ctx=z_v, eq_q=z_q, eq_g_lex=z_g, eq_g_ctx=z_g, ar_keys=z_k, ar_next=z_n,
+            )
+        y_big_rms = y_big.square().mean(dim=-1, keepdim=True).sqrt()
+        base_env = (net.u.shape[-1] / max(1, net.rank_shared)) ** 0.5
+        self.assertTrue(torch.isfinite(y_big).all())
+        self.assertTrue((y_big_rms <= base_env * net.gamma * rms_x + 1e-5).all())
+        self.assertTrue((y_big_rms > 0.10 * net.gamma * rms_x).all())
+        self.assertTrue(torch.equal(y_zero, torch.zeros_like(y_zero)))
+
+        # 2. Pre-span context u-1=1 key suppression (key_gate < 0.02 prevents Markov re-entry loop) while interior u=2 activates
+        with torch.no_grad():
+            for mod in (net.tap_proj['1'], net.tap_proj['3'], net.eq_bi_conv, net.tok_cond, net.eq_bi_attn):
+                for param in mod.parameters():
+                    param.zero_()
+            net.eq_pos_emb.copy_(torch.eye(16, 16).repeat(16, 1))
+            for head in (net.next_salience, net.begin_salience):
+                head.weight.zero_()
+                head.bias.fill_(-4.0)
+                head.weight[0, 2] = 2.0
+        e_tok = torch.eye(5, 16)
+        enc = net.encode_chunk_equivariant(
+            {1: torch.ones(5, 16), 3: torch.ones(5, 16)},
+            SlotMeta('p135', 'ctx_stream', 'm0', 1, 1, (0, 10), 0, claim_text='Bay M-11.'),
+            e_tok, torch.randn(5, 24),
+        )
+        self.assertGreater(float(enc['s_begin'][2]), 0.85)
+        self.assertGreater(float(enc['s_next'][2]), 0.85)
+        self.assertLess(float(enc['s_next'][1]), 0.05)
+        self.assertLess(float(enc['ar_keys'][1].detach().norm()), 0.02)
+        self.assertGreater(float(enc['ar_keys'][2].detach().norm()), 0.90)
+        self.assertLess(float(enc['ar_keys'][-1].detach().norm()), 0.02)
+        self.assertEqual(float(enc['ar_next'][-1].detach().abs().max()), 0.0)
+
+        # 3. 808-episode density + deduplicated proper nouns + trainable (net.u, net.v) + non-pointer abstention
+        worlds = build_training_worlds(repeats=1)
+        worlds_8 = build_training_worlds(repeats=8)
+        self.assertEqual(len(worlds_8), 808)
+        self.assertEqual(len([e for e in worlds if '-compound-' in e.pair_id]), 6)
+        self.assertEqual(len([e for e in worlds if '-causal-' in e.pair_id]), 4)
+        self.assertTrue(any(e.extra_pointer_values for e in worlds))
+        self.assertTrue(any(e.pointer_value and e.truth != e.pointer_value and e.pointer_value in e.truth for e in worlds))
+        self.assertTrue(all('Fernwick' not in ' '.join(e.chunks) and '岑月禾' not in ' '.join(e.chunks)
+                            for e in worlds_8))
+
+        class _FastTok(TinyTokenizer):
+            is_fast, eos_token_id = True, 0
+            def __call__(self, text, **kw):
+                parts = list(re.finditer(r'\w+|[^\s\w]', text))
+                return dict(input_ids=[self.vocab.setdefault(m.group(0), 1 + len(self.vocab) % 254) for m in parts],
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+
+        class _MaskTinyQwen(TinyQwen):
+            def forward(self, input_ids, attention_mask=None, **kw):
+                return super().forward(input_ids, **kw)
+
+        model = _MaskTinyQwen()
+        model.model.layers = nn.ModuleList(list(model.model.layers)[:4])
+        model.eval().requires_grad_(False)
+        tok = _FastTok()
+        mf_ep = SyntheticEpisode('p135-mf', 'A', 'CTX_STREAM',
+                                 ('0. Tag of Nora is KTR205.\n1. Tag of Bram is H418.',),
+                                 'Tag of Bram?', 'H418', 'KTR205', (0,),
+                                 pointer_value='H418', extra_pointer_values=('KTR205',))
+        np_ep = SyntheticEpisode('p135-np', 'A', 'KB_OMEGA',
+                                 ('Bench column drifts during altitude run.',),
+                                 'Altitude behavior?', 'must pause logging because column drifts',
+                                 'continues logging', (0,))
+        hist_ep = SyntheticEpisode('p137-hist', 'A', 'CTX_STREAM',
+                                   ('0. Tag of Nora is KTR205.\n1. Tag of Bram is H418.',),
+                                   'Both tags in order?', 'KTR205 H418', 'H418 KTR205', (0,),
+                                   pointer_value='KTR205', extra_pointer_values=('H418',))
+        null_ep = SyntheticEpisode('p138-null', 'A', 'KB_OMEGA',
+                                   ('Team Alpha is based in Alderbay.',),
+                                   'Where is Team Beta based?', 'unknown in library', '', ())
+        ext = lambda _txt, n: (torch.ones(n, 64), torch.ones(n, 128))
+        cached = cache_training_episodes(model, tok, [mf_ep, np_ep, hist_ep, null_ep], (2, 3), (0, 1), equivariant_extractor=ext)
+        self.assertGreaterEqual(float(cached[0].chunk_span_masks[0][0].sum()), 2.0)
+        self.assertTrue(cached[0].chunk_entry_positions[0])
+        self.assertIsNone(cached[1].target_value_span)
+        self.assertIsNone(cached[1].chunk_span_masks[0])
+        self.assertEqual(len(cached[2].chunk_target_spans[0]), 2)
+        init_d = {l: (torch.eye(8, 128), torch.eye(64, 8)) for l in (2, 3)}
+        cfg = HyperTrainConfig(hook_layers=(2, 3), tap_layers=(0, 1), output_dir=Path('.'),
+                               steps=4, learning_rate=5e-3, rank_shared=8, rank_slot=2, key_dim=8,
+                               d_model=16, read_heads=2, bank_distractors=0, grad_accum=1, checkpoint_layers=False)
+        seen_targets: dict[str, list[list[int]]] = {}
+        orig_obj = training_objective
+        def _capture_obj(logits, target_ids, *a, **kw):
+            if kw.get('pointer_targets') is not None:
+                n_tok = len(target_ids)
+                tag = ('mf' if n_tok == len(cached[0].target_ids)
+                       else 'hist' if n_tok == len(cached[2].target_ids)
+                       else 'null' if n_tok == len(cached[3].target_ids) else 'np')
+                seen_targets[tag] = [row.nonzero().flatten().tolist() for row in kw['pointer_targets'][0]]
+            return orig_obj(logits, target_ids, *a, **kw)
+        with patch('rolling.hyper_train.training_objective', side_effect=_capture_obj):
+            art, _, _ = _train_single_core('per_layer', cfg, model, tok, cached, (), init_d,
+                                           4, 64, 128, torch.device('cpu'), perf_counter(), equivariant_extractor=ext)
+        self.assertTrue(art.net.u.requires_grad)
+        self.assertTrue(art.net.v.requires_grad)
+        self.assertFalse(torch.equal(art.net.u[0].detach(), init_d[2][0]))
+        self.assertFalse(torch.equal(art.net.v[0].detach(), init_d[2][1]))
+        self.assertNotEqual(float(art.net.start_bias.detach()), 0.0)
+        self.assertGreater(float(art.net.ar_q_b.weight.detach().abs().max()), 0.0)
+        mf_labels = seen_targets['mf']
+        hist_labels = seen_targets['hist']
+        self.assertNotIn('np', seen_targets)
+        self.assertEqual(mf_labels[0], [1])
+        if 'null' in seen_targets:
+            self.assertTrue(all(row == [0] for row in seen_targets['null']))
+        s2_start = cached[2].chunk_target_spans[0][1][0]
+        self.assertEqual(hist_labels[s2_start], [1])
+        self.assertNotIn(0, hist_labels[s2_start])
+
+    def test_plan0136_hyphen_subterm_and_enumeration_complementary_head_routing(self):
+        from .hyper_bridge import _lex_terms
+        subterms = _lex_terms('[2026-03-01] css_var:--orbit-accent => #7264b3')
+        self.assertIn('orbit-accent', subterms)
+        self.assertIn('orbit', subterms)
+        self.assertIn('accent', subterms)
+        self.assertIn('#7264b3', subterms)
+        self.assertNotIn('2026', subterms)
+        net = HyperBridgeNet(24, 24, n_layers=4, tap_layers=(1,), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=4)
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.override_head.bias.copy_(torch.tensor([10.0, -10.0]))
+            net.lex_weight.fill_(4.0)
+        z8, zf = torch.empty(0, dtype=torch.int8), torch.empty(0, dtype=torch.float32)
+        s_port = SlotRecord(SlotMeta('s-port', 'kb_omega', 'm1', 1, 1, (0, 1), 0,
+                                     conflict_slot='const:port', claim_text='deployment.json application port is 9269'),
+                            torch.zeros(4, 8), torch.zeros(64), z8, z8, zf, zf, zf)
+        s_flush = SlotRecord(SlotMeta('s-flush', 'kb_omega', 'm2', 2, 2, (0, 2), 1,
+                                      conflict_slot='const:metrics.flush_seconds',
+                                      claim_text='metrics flush_seconds interval in seconds is 37'),
+                             torch.zeros(4, 8), torch.zeros(64), z8, z8, zf, zf, zf)
+        s_css = SlotRecord(SlotMeta('s-css', 'kb_omega', 'm3', 2, 2, (0, 2), 2,
+                                    conflict_slot='css_var:--orbit-accent',
+                                    claim_text='css_var:--orbit-accent => #7264b3'),
+                           torch.zeros(4, 8), torch.zeros(64), z8, z8, zf, zf, zf)
+        bank = DualTrackBankView((s_port, s_flush, s_css), {}, {}, {}, -1)
+        q_enum = 'What is the metrics flush interval in seconds and the CSS orbit accent? Include both values.'
+        read_enum = net.forward_read(torch.zeros(24), bank, query_text=q_enum)
+        self.assertEqual(read_enum['complementary_ids'], frozenset({'s-flush', 's-css'}))
+        w_enum = (read_enum['head_weights'].unsqueeze(-1) * read_enum['pi']).sum(0).tolist()
+        sel_ids = {rec.meta.slot_id for rec, w in zip(read_enum['records'], w_enum) if w > 1e-4}
+        self.assertIn('s-flush', sel_ids)
+        self.assertIn('s-css', sel_ids)
+        q_single = 'What is the metrics flush interval in seconds?'
+        read_single = net.forward_read(torch.zeros(24), bank, query_text=q_single)
+        self.assertEqual(read_single['complementary_ids'], frozenset({'s-flush'}))
+
+
+class Plan0137GateRouteAdapterContracts(unittest.TestCase):
+    def test_geometry_all_zone2_rms_and_route_sqrt_h_cap(self):
+        import inspect
+        from . import ModelGeometry
+
+        self.assertEqual(tuple(inspect.signature(ModelGeometry.from_model).parameters),
+                         ('model', 'decoder', 'lex_layers', 'model_type'))
+        torch.manual_seed(137)
+        model = TinyQwen()
+        with torch.no_grad():
+            model.model.layers[18].mlp.down_proj.weight.mul_(6.0)
+        adapter = QwenRollingAdapter(model, TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        geom = ModelGeometry.from_model(model, model.model, adapter.config.lex_layers, 'qwen3')
+        self.assertTrue(set(adapter.config.zone2_layers) <= set(geom.down_proj_rms))
+        self.assertNotIn(18, adapter.config.lex_layers)
+        expected_18 = torch.linalg.vector_norm(
+            model.model.layers[18].mlp.down_proj.weight.detach(), dtype=torch.float32) / (64 ** 0.5)
+        torch.testing.assert_close(geom.down_proj_rms[18], expected_18)
+        self.assertGreater(float(expected_18), 1.0)
+        basis = build_provider_shared_basis(geom, adapter.config.zone2_layers, adapter.config.lex_layers)
+        spec = RouteSpec('D', uass_cap=1.0)
+        unit = compile_unit(dict(unit_id='u', claim_text='A diagnostic observation.'), geom, spec=spec,
+                            shared_basis=basis, tokenizer=adapter.tokenizer)
+        x = torch.ones(1, 1, 128)
+        hedge = torch.full((len(adapter.config.zone2_layers), 64), 20.0)
+        delta, _, _ = compute_layer_delta_step(
+            18, x, {'u': 1.0}, {'u': unit}, PrefixCursorState({}), shared_basis=basis, spec=spec,
+            gate_params=replace(_full_space_params(64), d_hedge=hedge), hedged_uids=('u',))
+        expected_cap = (64 ** 0.5) * spec.uass_cap * x.square().mean().sqrt() * float(expected_18)
+        torch.testing.assert_close(delta[..., -1:, :].float().norm(), expected_cap.float())
+
+    def test_ec_gate_paired_iqr_rank2_shift_and_split_conformal_floor(self):
+        from math import ceil
+        from statistics import NormalDist
+        from .ec_gate import _IQR_STD_FACTOR
+
+        width, n = 32, 20
+        basis = torch.eye(width)
+        gate = ECGate()
+        gate.fit_base(basis, torch.zeros(width), provider_params=replace(
+            _full_space_params(width), w_in=basis, d_eff=16.))
+        enc = {'v0': basis[0], 'v1': basis[1], 'v2': basis[2], 'v3': basis[3]}
+        units = [
+            dict(unit_id='u_r1', claim_text='v0', rendered_text='v0', weight=1.,
+                 canonical_action=dict(domain='v0', target_text='', concept_views=['v0'])),
+            dict(unit_id='u_r2', claim_text='v0 v1', rendered_text='v0 v1', weight=1.,
+                 canonical_action=dict(domain='v0', target_text='', concept_views=['v0', 'v1'])),
+            dict(unit_id='u_emp', claim_text='v2', rendered_text='v2', weight=1.,
+                 canonical_action=dict(domain='v2', target_text='', concept_views=['v2'])),
+            dict(unit_id='u_tail', claim_text='v3', rendered_text='v3', weight=1.,
+                 canonical_action=dict(domain='v3', target_text='', concept_views=['v3'])),
+        ]
+        bank = gate.compile_bank(units, lambda s: enc.get(s, basis[4]), TinyTokenizer())
+        rows = torch.zeros(n, width)
+        rows[:, 6:] = torch.randn(n, width - 6, generator=torch.Generator().manual_seed(137)) * 0.2
+        rows[:, 0], rows[:, 5], rows[:, 3] = -0.5, 0.5, -0.3
+        rows[:, 2] = torch.tensor([-0.05] * 5 + [0.0] * 5 + [0.55] * 5 + [0.58] * 5)
+        rows[-1] = 0.0
+        rows[-1, 3], rows[-1, 4] = 0.99, 0.14
+        rows = torch.nn.functional.normalize(rows, dim=-1)
+        cut = gate.calibrate_conformal([(row[None], row[None], [set()]) for row in rows], bank)
+
+        base_shift = 16. ** -0.5
+        radial_std = base_shift * 0.5 ** 0.5
+        ref = (rows * (width ** 0.5 * radial_std) - base_shift).float()
+        mid = ref.sort(dim=0).values[n // 4:n - n // 4]
+        mid_std = float(mid.std(correction=0))
+        self.assertLess(mid_std, radial_std)
+        self.assertGreater(mid_std / _IQR_STD_FACTOR, radial_std)
+        loc = max(float(mid.mean()), -base_shift)
+        scale = mid_std / _IQR_STD_FACTOR
+        tail = float(ref.flatten().kthvalue(ceil((ref.numel() + 1) * 0.95)).values)
+        z = max((tail - loc) / scale, NormalDist().inv_cdf(1 - 0.05 / 2))
+        iso_r1, iso_r2 = loc + z * scale, (loc + base_shift) + z * scale
+        self.assertAlmostEqual(cut.gamma_by_uid['u_r1'], iso_r1, places=5)
+        self.assertAlmostEqual(cut.gamma_by_uid['u_r2'], iso_r2, places=5)
+        self.assertAlmostEqual(cut.gamma_by_uid['u_r2'] - cut.gamma_by_uid['u_r1'], base_shift, places=5)
+
+        emp_vals = [float(gate._window_glrt(row[None], bank, null_units=['u_emp'])[0][0]) for row in rows]
+        unit_mid = torch.tensor(emp_vals, dtype=torch.float64).sort().values[n // 4:n - n // 4]
+        emp_unscaled = float(unit_mid.mean()) + z * float(unit_mid.std(correction=0))
+        emp_paired = float(unit_mid.mean()) + z * (float(unit_mid.std(correction=0)) / _IQR_STD_FACTOR)
+        self.assertLess(emp_unscaled, iso_r1)
+        self.assertGreater(emp_paired, max(max(emp_vals), iso_r1))
+        self.assertAlmostEqual(cut.gamma_by_uid['u_emp'], emp_paired, places=5)
+
+        tail_vals = [float(gate._window_glrt(row[None], bank, null_units=['u_tail'])[0][0]) for row in rows]
+        tail_q = sorted(tail_vals)[ceil((n + 1) * 0.95) - 1]
+        self.assertGreater(tail_q, iso_r1)
+        # 25% IQR trimming rejects single/dual validation outliers while small samples (<19) keep +inf floor
+        self.assertAlmostEqual(cut.gamma_by_uid['u_tail'], iso_r1, places=5)
+        small_cut = gate.calibrate_conformal([(row[None], row[None], [set()]) for row in rows[:10]], bank)
+        self.assertEqual(small_cut.gamma_by_uid['u_tail'], float('inf'))
+
+    def test_equivariant_lead_gate_grad_multislot_nan_safe_cap_and_read_targets(self):
+        from .hyper_bridge import (
+            DualTrackBankView, HyperBridgeNet, ProviderHyperArtifact, SlotMeta, SlotRecord,
+            _cap_multislot_delta, prepare_active_slots,
+        )
+        from .hyper_train import _build_read_targets
+
+        torch.manual_seed(1371)
+        net = HyperBridgeNet(16, 24, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=4, gamma=1.0)
+        # 1. lead_gate & span_end straight-through gradients are non-zero at initialization (s_next ~ 0.5)
+        taps = {1: torch.randn(4, 16), 3: torch.randn(4, 16)}
+        e_tok, dp_top = torch.randn(4, 16), torch.randn(4, 24)
+        net.zero_grad(set_to_none=True)
+        enc = net.encode_chunk_equivariant(taps, SlotMeta('lg', 'ctx_stream', 'm', 1, 1), e_tok, dp_top)
+        (enc['ar_keys'].sum() + enc['ar_next'].sum()).backward()
+        self.assertIsNotNone(net.next_salience.bias.grad)
+        self.assertGreater(float(net.next_salience.bias.grad.abs().sum()), 0.0)
+
+        # 2. K==1 zero-weight w_0=0 backward has zero NaN; K>=2 uses sqrt gain + _cap_multislot_delta
+        w0 = torch.tensor(0.0, requires_grad=True)
+        g_single = w0 * torch.ones(3)
+        g_single.sum().backward()
+        self.assertTrue(torch.isfinite(w0.grad).all())
+
+        q8 = torch.ones(2, 4, 2, dtype=torch.int8)
+        sc = torch.ones(2, 1, 1)
+        lg = torch.ones(2, 2)
+        mk_eq = lambda sid: SlotRecord(
+            SlotMeta(sid, 'kb_omega', sid, 1, 1, claim_text=f'fact {sid}'),
+            torch.ones(4, 8), torch.zeros(64), q8, q8, sc, sc, lg,
+            eq_v_lex_bf16=torch.full((2, 16), 10.0, dtype=torch.bfloat16),
+            eq_v_ctx_bf16=torch.full((2, 16), 10.0, dtype=torch.bfloat16),
+            eq_q_bf16=torch.ones(2, 4, 2, dtype=torch.bfloat16),
+            eq_g_lex=torch.full((2, 2), 10.0), eq_g_ctx=torch.full((2, 2), 10.0),
+            eq_ar_keys_bf16=torch.ones(3, net.d_ar, dtype=torch.bfloat16),
+            eq_ar_next_bf16=torch.full((3, 16), 10.0, dtype=torch.bfloat16),
+        )
+        r1, r2 = mk_eq('e1'), mk_eq('e2')
+        art = ProviderHyperArtifact(net)
+        read_two = dict(records=(r1, r2), head_weights=torch.tensor([0.5, 0.5, 0.0, 0.0]),
+                        pi=torch.tensor([[0.6, 0.4], [0.4, 0.6], [0.0, 0.0], [0.0, 0.0]]))
+        dfn, sel = prepare_active_slots(read_two, art, torch.device('cpu'))
+        self.assertEqual(sel, ('e1', 'e2'))
+        x = torch.randn(1, 2, 24)
+        y = dfn(3, x)
+        rms_x = x.square().mean(dim=-1, keepdim=True).sqrt()
+        scale_d = (64.0 / max(64, net.hidden_size)) ** 0.5
+        base_env = (net.u.shape[-1] / max(1, net.rank_shared)) ** 0.5
+        cap_top = (base_env + max(0.95, 1.5 * scale_d) + max(2.4, 10.0 * scale_d)) * float(net.gamma) * rms_x
+        self.assertTrue((y.square().mean(dim=-1, keepdim=True).sqrt() <= cap_top + 1e-4).all())
+
+        # 3. _build_read_targets complementary head assignment & zero-overlap round-robin
+        read_stub = dict(
+            z_read=torch.zeros(4, 4),
+            head_weights=torch.full((4,), 0.25),
+            head_lex=torch.tensor([
+                [0.0, 3.0, 0.1, 0.0],
+                [0.0, 0.2, 2.5, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ]),
+            n_active_heads=4,
+        )
+        fy, mix = _build_read_targets(read_stub, [1, 2])
+        self.assertEqual(int(fy[0].argmax()), 1)
+        self.assertEqual(int(fy[1].argmax()), 2)
+        torch.testing.assert_close(fy.sum(dim=-1), torch.ones(4))
+        self.assertIsNotNone(mix)
+        fy_zero, _ = _build_read_targets(dict(read_stub, head_lex=torch.zeros(4, 4)), [1, 2])
+        self.assertEqual([int(fy_zero[h].argmax()) for h in range(2)], [1, 2])
+        torch.testing.assert_close(fy_zero[2], torch.tensor([0.0, 0.5, 0.5, 0.0]))
+        torch.testing.assert_close(fy_zero[3], torch.tensor([0.0, 0.5, 0.5, 0.0]))
+
+    def test_session_runner_ungated_delta_wash_and_adapter_cache_bypass(self):
+        from .session_runner import SessionRunner
+
+        hdr = FixedHeader('sys', '{}', 'rules')
+        prompt = torch.tensor([[1, 2]])
+        logits = torch.full((1, 16), -5.0)
+        logits[0, 7] = 5.0
+        wash = Mock(return_value=3.5)
+        res = SessionRunner().run_turn(
+            hdr, prompt, slice(0, 2), {15}, step_forward_fn=lambda *_: logits,
+            decode_tokens_fn=lambda xs: str(xs), wash_fn=wash, step_gate_fn=None,
+            needs_wash=True, max_new_tokens=2, has_layer_delta=True)
+        wash.assert_called_once_with(res.token_ids)
+        self.assertEqual(res.gate_fired_tokens, 0)
+        self.assertEqual(res.eot_wash_ms, 3.5)
+        for kw in (dict(step_gate_fn=None, has_layer_delta=False, needs_wash=True),
+                   dict(step_gate_fn=None, has_layer_delta=True, needs_wash=False),
+                   dict(step_gate_fn=lambda *_: False, has_layer_delta=True, needs_wash=True)):
+            wash.reset_mock()
+            skipped = SessionRunner().run_turn(
+                hdr, prompt, slice(0, 2), {15}, step_forward_fn=lambda *_: logits,
+                decode_tokens_fn=lambda xs: str(xs), wash_fn=wash, max_new_tokens=1, **kw)
+            wash.assert_not_called()
+            self.assertEqual(skipped.eot_wash_ms, 0.0)
+
+        torch.manual_seed(137)
+        adapter = QwenRollingAdapter(TinyQwen(), TinyTokenizer(), BaseAdapterConfig('cpu-test'))
+        turn = SingleTurnInput('Give an action', 'observed state')
+        adapter.generate_turn(hdr, turn, cache_key='s1', needs_wash=False, max_new_tokens=1)
+        self.assertGreater(adapter.generate_turn(hdr, turn, cache_key='s1', needs_wash=False,
+                                                 max_new_tokens=1).cache_hit_tokens, 0)
+        seen_widths = []
+        def delta(_layer, x):
+            seen_widths.append(x.shape[-2])
+            return x.new_full((*x.shape[:-1], 64), 0.05)
+        ungated = adapter.generate_turn(hdr, turn, step_gate_fn=None, layer_delta_fn=delta, hook_layers=None,
+                                        cache_key='s1', needs_wash=True, max_new_tokens=2)
+        self.assertEqual(ungated.cache_hit_tokens, 0)
+        self.assertGreater(ungated.eot_wash_ms, 0.0)
+        self.assertIn(ungated.prompt_tokens, seen_widths)
+        gated = adapter.generate_turn(hdr, turn, step_gate_fn=lambda *_: {'u': 1.0}, layer_delta_fn=delta,
+                                      hook_layers=None, cache_key='s1', needs_wash=False, max_new_tokens=1)
+        self.assertGreater(gated.cache_hit_tokens, 0)
+
+    def test_plan0144_timestamp_header_skip_and_single_span_causal_negative_masks(self):
+        from time import perf_counter
+        from .hyper_train import (
+            HyperTrainConfig, SyntheticEpisode, _chunk_truth_span_mask,
+            _train_single_core, build_training_worlds, cache_training_episodes,
+        )
+
+        with self.assertRaises(ValueError):
+            SyntheticEpisode('bad-neg', 'A', 'KB_OMEGA', ('port is 9123.',), 'Port?', '9123', '', (0,),
+                             pointer_value='9123', negative_span_mask=True)
+        with self.assertRaises(ValueError):
+            SyntheticEpisode('bad-neg-extra', 'A', 'KB_OMEGA', ('port is 9123.',), 'Port?', '9123', '', (0,),
+                             extra_pointer_values=('9123',), negative_span_mask=True)
+
+        class _FastTok144(TinyTokenizer):
+            is_fast, eos_token_id = True, 0
+            def __call__(self, text, **kw):
+                parts = list(re.finditer(r'\w+|[^\s\w]', text))
+                return dict(input_ids=[self.vocab.setdefault(m.group(0), 1 + len(self.vocab) % 254) for m in parts],
+                            offset_mapping=[(m.start(), m.end()) for m in parts])
+
+        class _MaskTinyQwen144(TinyQwen):
+            def forward(self, input_ids, attention_mask=None, **kw):
+                return super().forward(input_ids, **kw)
+
+        tok = _FastTok144()
+        ts_chunk = '[2026-10-15T05:15:00+00:00] 产线1号: 产线1号每批次必须留样 15 件。'
+        hdr_end = ts_chunk.index('产线1号每批次')
+        raw_enc = tok(ts_chunk, add_special_tokens=False, return_offsets_mapping=True)
+        s_mask, b_mask, _, offs, occs = _chunk_truth_span_mask(tok, ts_chunk, '15', len(raw_enc['input_ids']), True)
+        self.assertEqual(len(occs), 1)
+        self.assertGreaterEqual(occs[0][0], hdr_end)
+        for ti, (a, b) in enumerate(offs):
+            if b <= hdr_end:
+                self.assertEqual(float(s_mask[ti]), 0.0)
+                self.assertEqual(float(b_mask[ti]), 0.0)
+        self.assertEqual(float(s_mask.sum()), 1.0)
+        self.assertEqual(float(b_mask.sum()), 1.0)
+
+        worlds = build_training_worlds(repeats=3)
+        self.assertTrue(all(not e.negative_span_mask for e in worlds if '-causal-en' in e.pair_id))
+        neg_eps = [e for e in worlds if e.negative_span_mask]
+        self.assertEqual(len(neg_eps), 3 * (2 + 2 + 6))
+        neg_texts = [e.chunks[0] for e in neg_eps]
+        self.assertTrue(any(not t.startswith('[') for t in neg_texts))
+        self.assertTrue(any(re.match(r'^\[[^\]]+\]:\s', t) for t in neg_texts))
+        self.assertTrue(any(re.match(r'^\[[^\]]+\]\s+[^:\n]+:\s', t) for t in neg_texts))
+        self.assertTrue(any('-en-cause-' in e.pair_id for e in neg_eps))
+        self.assertTrue(any('-zh-cause-' in e.pair_id for e in neg_eps))
+
+        model = _MaskTinyQwen144()
+        model.model.layers = nn.ModuleList(list(model.model.layers)[:4])
+        model.eval().requires_grad_(False)
+        ext = lambda _txt, n: (torch.ones(n, 64), torch.ones(n, 128))
+        subset = [
+            e for e in worlds
+            if any(k in e.pair_id for k in (
+                'rand-0-cause', 'rand-1-cause', 'syn-0-causal-zh', 'syn-1-causal-zh',
+                'episode-0-zh-cause-iff', 'episode-0-en-cause-if', 'episode-0-en-cause-only_if',
+                'episode-0-zh-revision', 'episode-0-zh-multi-hop', 'episode-0-zh-tool-json',
+            ))
+        ]
+        cached_sub = cache_training_episodes(model, tok, subset, (2, 3), (0, 1), equivariant_extractor=ext)
+        for c_item in cached_sub:
+            for vc in c_item.chunk_value_counts:
+                self.assertLessEqual(vc, 1)
+            if c_item.episode.negative_span_mask:
+                self.assertIsNone(c_item.target_value_span)
+                self.assertEqual(c_item.chunk_value_counts, (0,))
+                self.assertIsNotNone(c_item.chunk_span_masks[0])
+                sm0, bm0 = c_item.chunk_span_masks[0]
+                self.assertEqual(float(sm0.sum()), 0.0)
+                self.assertEqual(float(bm0.sum()), 0.0)
+            if '-revision' in c_item.episode.pair_id:
+                self.assertEqual(c_item.chunk_value_counts, (0, 0))
+
+        neg_only_cached = [c for c in cached_sub if c.episode.negative_span_mask][:2]
+        init_d = {l: (torch.eye(8, 128), torch.eye(64, 8)) for l in (2, 3)}
+        cfg = HyperTrainConfig(hook_layers=(2, 3), tap_layers=(0, 1), output_dir=Path('.'),
+                               steps=8, learning_rate=2e-2, rank_shared=8, rank_slot=2, key_dim=8,
+                               d_model=16, read_heads=2, bank_distractors=0, grad_accum=1, checkpoint_layers=False)
+        torch.manual_seed(42)
+        art0, _, _ = _train_single_core('per_layer', replace(cfg, steps=1, learning_rate=0.0), model, tok,
+                                        neg_only_cached, (), init_d, 4, 64, 128, torch.device('cpu'),
+                                        perf_counter(), equivariant_extractor=ext)
+        torch.manual_seed(42)
+        art, _, _ = _train_single_core('per_layer', cfg, model, tok, neg_only_cached, (), init_d,
+                                       4, 64, 128, torch.device('cpu'), perf_counter(), equivariant_extractor=ext)
+        c0 = neg_only_cached[0]
+        m0 = SlotMeta('neg-0', 'kb_omega', 'neg-0', 1, 1, (0, len(c0.episode.chunks[0])), 0,
+                      claim_text=c0.episode.chunks[0])
+        enc0 = art0.net.encode_chunk_equivariant(c0.tap_hiddens[0], m0, *c0.chunk_eq_features[0])
+        enc1 = art.net.encode_chunk_equivariant(c0.tap_hiddens[0], m0, *c0.chunk_eq_features[0])
+        self.assertLess(float(enc1['s_begin'].mean()), float(enc0['s_begin'].mean()))
+        self.assertLess(float(enc1['s_next'].mean()), float(enc0['s_next'].mean()))
+
+
+class Plan0145DualGranularityContracts(unittest.TestCase):
+    def test_plan0145_route_h_session_key_clean_atom_speaker_docs_and_folding(self):
+        from unittest import mock
+        from rolling.hyper_bridge import (
+            ProviderHyperArtifact,
+            _raw_slot_covers_atom,
+            _slot_speaker_term_docs,
+            _slot_time_order,
+            extract_content_terms,
+        )
+        from rolling.state_engine import render_clean_atom
+
+        # 1. render_clean_atom strips internal stated_event:* placeholder while keeping real natural-language cause
+        self.assertEqual(
+            render_clean_atom({
+                'subject_id': 'Caroline',
+                'conflict_slot': 'fact:necklace',
+                'claim_text': 'grandma gave Caroline a silver necklace',
+                'root_cause': 'stated_event:Caroline',
+                't_fact': '2023-05-08',
+            }),
+            '[2023-05-08] Caroline: grandma gave Caroline a silver necklace',
+        )
+        self.assertIn(
+            '— heirloom gift',
+            render_clean_atom({
+                'subject_id': 'Caroline',
+                'conflict_slot': 'fact:necklace',
+                'claim_text': 'grandma gave Caroline a silver necklace',
+                'root_cause': 'heirloom gift',
+                't_fact': '2023-05-08',
+            }),
+        )
+
+        # 2. compile_unit(RouteSpec('H')) reuses _session_key(t_fact) and NEVER falls back to batch t_ingest
+        net = HyperBridgeNet(24, 32, n_layers=4, tap_layers=(1, 3), hook_layers=(2, 3),
+                             rank_shared=4, rank_slot=2, key_dim=8, d_model=16, read_heads=4)
+        art = ProviderHyperArtifact(net, d2l_merge_mode='gram_pro')
+        basis = {'encode_taps': lambda _u: {1: torch.ones(2, 24), 3: torch.ones(2, 24)}}
+        c_dated = compile_unit(
+            {
+                'unit_id': 'u_dated',
+                'source_msg_id': 'conv-26:turn-4:user_text',
+                'start_turn_id': 4,
+                'end_turn_id': 4,
+                't_fact': '1:56 pm on 8 May, 2023',
+                't_ingest': '2026-12-10',
+                'claim_text': 'Caroline attended an LGBTQ support group.',
+            },
+            None,
+            spec=RouteSpec('H', hyper_artifact=art),
+            shared_basis=basis,
+        )
+        from rolling.context_stream import _session_key
+        self.assertEqual(c_dated.hyper_slot.meta.session_key, _session_key('1:56 pm on 8 May, 2023'))
+        c_unk = compile_unit(
+            {
+                'unit_id': 'u_unk',
+                'source_msg_id': 'conv-26:turn-9:user_text',
+                't_fact': '不可知',
+                'calendar_ts_known': False,
+                't_ingest': '2026-12-10',
+                'claim_text': 'Caroline loves classics.',
+            },
+            None,
+            spec=RouteSpec('H', hyper_artifact=art),
+            shared_basis=basis,
+        )
+        self.assertEqual(c_unk.hyper_slot.meta.session_key, 'conv-26:turn-9:user_text')
+        self.assertNotEqual(c_unk.hyper_slot.meta.session_key, '2026-12-10')
+
+        # 3. kb_omega _slot_speaker_term_docs output keys strictly <= known_speakers (zero all_subj_terms pollution)
+        car_k = frozenset(extract_content_terms('Caroline'))
+        mel_k = frozenset(extract_content_terms('Melanie'))
+        known = (car_k, mel_k)
+        m_grandma = SlotMeta(
+            'g1', 'kb_omega', 'm1:user_text', 2, 2, seq_order=50,
+            subject_id='grandma', conflict_slot='necklace_gift',
+            claim_text='[2023-05-08] grandma | necklace_gift: gave silver necklace',
+        )
+        self.assertEqual(_slot_speaker_term_docs(m_grandma, known), {})
+        m_task = SlotMeta(
+            'g2', 'kb_omega', 'm1:user_text', 2, 2, seq_order=51,
+            subject_id='当轮任务', conflict_slot='camping_trip',
+            claim_text='[2023-05-08] camping_trip: camped at Mirror Fjord',
+        )
+        self.assertEqual(_slot_speaker_term_docs(m_task, known), {})
+        m_rel = SlotMeta(
+            'g3', 'kb_omega', 'm2:user_text', 3, 3, seq_order=52,
+            subject_id="Caroline's grandma", conflict_slot='fact:necklace_gift',
+            claim_text="[2023-05-08] Caroline's grandma: gave Caroline a silver necklace.",
+        )
+        docs_rel = _slot_speaker_term_docs(m_rel, known)
+        self.assertEqual(set(docs_rel.keys()), {car_k})
+        self.assertIn('necklac', docs_rel[car_k])
+
+        # 3b. Co-mention ("Caroline told Melanie...", "Caroline and Melanie...") keeps Caroline eligible,
+        #     whereas pure reportage with event:caroline_chat & fact:sunrise_painting exclusively attributes to Melanie
+        m_told = SlotMeta(
+            'g4', 'kb_omega', 'm3:user_text', 4, 4, seq_order=53,
+            subject_id='Caroline', conflict_slot='event:support_group',
+            claim_text='[2023-05-08] Caroline | event:support_group: Caroline told Melanie she attended an LGBTQ support group.',
+        )
+        docs_told = _slot_speaker_term_docs(m_told, known)
+        self.assertIn('lgbtq', docs_told[car_k])
+        self.assertIn('lgbtq', docs_told[mel_k])
+
+        m_coord = SlotMeta(
+            'g5', 'kb_omega', 'm4:user_text', 5, 5, seq_order=54,
+            subject_id='Caroline and Melanie', conflict_slot='event:camping_trip',
+            claim_text='[2023-05-08] Caroline and Melanie | event:camping_trip: Caroline and Melanie went camping at Mirror Fjord.',
+        )
+        docs_coord = _slot_speaker_term_docs(m_coord, known)
+        self.assertEqual(set(docs_coord.keys()), {car_k, mel_k})
+        self.assertIn('fjord', docs_coord[car_k])
+        self.assertIn('fjord', docs_coord[mel_k])
+
+        m_pure_rep = SlotMeta(
+            'g6', 'kb_omega', 'm5:user_text', 6, 6, seq_order=55,
+            subject_id='Caroline', conflict_slot='fact:sunrise_painting',
+            claim_text='[2023-05-08] Caroline | event:caroline_chat: Melanie painted a lavender sunrise.',
+        )
+        docs_rep = _slot_speaker_term_docs(m_pure_rep, known)
+        self.assertIn('sunris', docs_rep[mel_k])
+        self.assertIn('paint', docs_rep[mel_k])
+        self.assertNotIn('sunris', docs_rep.get(car_k, {}))
+        self.assertNotIn('paint', docs_rep.get(car_k, {}))
+
+        z8 = torch.zeros(2, 4, 2, dtype=torch.int8)
+        zf = torch.ones(2, 2)
+        d2l_t = torch.ones(2, 2, 24, dtype=torch.bfloat16)
+
+        def _rec(meta: SlotMeta) -> SlotRecord:
+            ks = torch.tensor([[1.0] * 8, [-1.0] * 8, [1.0, -1.0] * 4, [-1.0, 1.0] * 4])
+            return SlotRecord(meta, ks, torch.zeros(64), z8, z8, zf, zf, torch.ones(2),
+                              d2l_a_bf16=d2l_t, d2l_b_bf16=d2l_t)
+
+        ctx_car = _rec(SlotMeta('c_car', 'ctx_stream', '["m1","m2"]', 1, 5, seq_order=5,
+                                subject_id='Caroline', claim_text='[2023-05-08] Caroline: Hi there.', session_key='s1'))
+        ctx_mel = _rec(SlotMeta('c_mel', 'ctx_stream', '["m3"]', 6, 6, seq_order=6,
+                                subject_id='Melanie', claim_text='[2023-05-08] Melanie: Hello friend.', session_key='s1'))
+        rec_pure_rep = _rec(m_pure_rep)
+        rec_grandma = _rec(m_grandma)
+        view_dual = DualTrackBankView((ctx_car, ctx_mel, rec_pure_rep, rec_grandma), {}, {}, {}, -1)
+        rs_lure = net.forward_read(torch.ones(24), view_dual, query_text='What sunrise painting did Caroline paint?')
+        self.assertNotIn('g6', rs_lure['coarse_candidates'])
+        rs_grandma = net.forward_read(torch.ones(24), view_dual, query_text='Who gave the silver necklace to grandma?')
+        self.assertIn('g1', rs_grandma['coarse_candidates'])
+
+        # 4. RPMB-Spec: _slot_time_order, non-deleting parent+child single-authority co-existence in prepare_active_slots,
+        #    per-track BM25 length normalization, track-scoped session diversity _tskey, and natural relative date anchors
+        self.assertEqual(_slot_time_order(m_grandma), 2)
+        raw_parent = _rec(SlotMeta('raw_p', 'ctx_stream', '["conv-26:t1","conv-26:t2"]', 1, 5, seq_order=5,
+                                   subject_id='Caroline', claim_text='Caroline has classics, sci-fi, and adoption notes ' + ('detail ' * 35),
+                                   session_key='s1'))
+        atom_c1 = _rec(SlotMeta('atom_1', 'kb_omega', 'conv-26:t2:user_text', 2, 2, seq_order=99,
+                                subject_id='Caroline', claim_text='[2023-05-08] Caroline: Caroline reads classics.', session_key='s1'))
+        atom_c2 = _rec(SlotMeta('atom_2', 'kb_omega', 'conv-26:t2:user_text', 2, 2, seq_order=100,
+                                subject_id='Caroline', claim_text='[2023-05-08] Caroline: Caroline reads sci-fi.', session_key='s1'))
+        cross_b = _rec(SlotMeta('cross_b', 'kb_omega', 'conv-26:t9:user_text', 9, 9, seq_order=101,
+                                subject_id='Caroline', claim_text='[2023-05-12] Caroline: Caroline joined book club.', session_key='s2'))
+        noise_ctx = _rec(SlotMeta('noise_c', 'ctx_stream', '["conv-26:t10"]', 10, 10, seq_order=10,
+                                  subject_id='Caroline', claim_text='[2023-05-15] Caroline: Hello.', session_key='s3'))
+        self.assertTrue(_raw_slot_covers_atom(raw_parent.meta, atom_c1.meta))
+
+        # Single-authority prepare_active_slots: preserves raw_parent alongside children (no parent deletion),
+        # requires zero record_topical_terms field, rejects low-weight noise (< tau_keep), and enforces gain <= 1.0
+        coexist_read = dict(
+            records=(raw_parent, atom_c1, atom_c2, cross_b, noise_ctx),
+            head_weights=torch.ones(1),
+            pi=torch.tensor([[0.36, 0.24, 0.12, 0.09, 0.01]]),
+        )
+        with mock.patch('slot.units.merge_unit_deltas', return_value=({f'layers.{l}.mlp.down_proj': (torch.zeros(2, 24), torch.zeros(24, 2)) for l in (2, 3)}, {})) as m_merge:
+            _, chosen_ids = prepare_active_slots(coexist_read, art, torch.device('cpu'), receipt_sufficient=True)
+        self.assertEqual(chosen_ids, ('raw_p', 'atom_1', 'atom_2', 'cross_b'))
+        self.assertNotIn('noise_c', chosen_ids)
+        passed_deltas = m_merge.call_args.args[0]
+        base_b_norm = float(d2l_t.float()[0].norm())
+        for layer_map, _ in passed_deltas:
+            self.assertLessEqual(float(layer_map['layers.2.mlp.down_proj'][1].norm()), base_b_norm + 1e-5)
+
+        # Upstream mutation-killing contracts for RPMB-Spec:
+        # (a) Per-track BM25 avg_by_track anti-dilution invariance: adding 16 short kb_omega micro-slots
+        #     must NOT penalize a long ctx_stream block's BM25 lexical score relative to short kb_omega top!
+        long_ctx = _rec(SlotMeta('long_ctx', 'ctx_stream', '["conv-26:t1"]', 1, 1, seq_order=1,
+                                 subject_id='Henrik', claim_text='[2023-05-01] Henrik: glassblowing kiln ' + ('filler ' * 60),
+                                 session_key='s_bm'))
+        top_kb = _rec(SlotMeta('top_kb', 'kb_omega', 'conv-26:t3:user_text', 3, 3, seq_order=3,
+                               subject_id='Henrik', claim_text='[2023-05-03] Henrik: glassblowing kiln.',
+                               session_key='s_top'))
+        many_atoms = tuple(
+            _rec(SlotMeta(f'sh_{idx}', 'kb_omega', f'conv-26:t{idx+20}:user_text', 20 + idx, 20 + idx, seq_order=120 + idx,
+                          subject_id='Henrik', claim_text='[2023-05-20] Henrik: pottery note.', session_key=f's_{idx}'))
+            for idx in range(16)
+        )
+        view_flooded = DualTrackBankView((long_ctx, top_kb, *many_atoms), {}, {}, {}, -1)
+        rs_empty = net.forward_read(torch.ones(24), view_flooded, query_text='')
+        self.assertEqual(len(rs_empty['record_topical_terms']), len(rs_empty['records']))
+        rs_flooded = net.forward_read(torch.ones(24), view_flooded, query_text='What glassblowing kiln did Henrik visit?')
+        lex_flood = {r.meta.slot_id: float(v) for r, v in zip(rs_flooded['records'], rs_flooded['lex_norms'], strict=True)}
+        # With per-track avg_by_track, both long_ctx (sole ctx_stream) and top_kb (equal length to many_atoms)
+        # have length / t_avg == 1.0 and identical doc[t] == 1 -> identical BM25 score (1.0), whereas global avg_len drops long_ctx < 0.35!
+        self.assertAlmostEqual(lex_flood['long_ctx'], 1.0, places=5)
+        self.assertAlmostEqual(lex_flood['long_ctx'], lex_flood['top_kb'], places=5)
+
+        # (b) Dual-track recent[:8] (ranks 5..8 per track) + independent 4-round per-track IDF completion:
+        q_pos = torch.ones(24)
+        idf_terms = ('bravo', 'charlie', 'delta', 'echo')
+        kb_idf4 = tuple(
+            _rec(SlotMeta(f'kbi_{j}', 'kb_omega', f'm:ki{j}', 1 + j, 1 + j, seq_order=1 + j,
+                          subject_id='Henrik', claim_text=f'[2023-05-01] Henrik: {term} ' + ('pad ' * 30), session_key=f'ski_{j}'))
+            for j, term in enumerate(idf_terms)
+        )
+        ctx_idf4 = tuple(
+            _rec(SlotMeta(f'ctxi_{j}', 'ctx_stream', f'["m:ci{j}"]', 1 + j, 1 + j, seq_order=50 + j,
+                          subject_id='Henrik', claim_text=f'[2023-05-01] Henrik: {term} ' + ('pad ' * 30), session_key=f'sci_{j}'))
+            for j, term in enumerate(idf_terms)
+        )
+        # 8 newer 3-term slots outscore the padded 1-term idf slots (1.6934 > 1.5578), filling BOTH sem[:8] and rec[:8] per track!
+        kb_hi = tuple(
+            _rec(SlotMeta(f'kbh_{i}', 'kb_omega', f'm:kh{i}', 60 + i, 60 + i, seq_order=60 + i,
+                          subject_id='Henrik', claim_text='[2023-05-12] Henrik: alpha zeta eta.', session_key=f'skh_{i}'))
+            for i in range(8)
+        )
+        ctx_hi = tuple(
+            _rec(SlotMeta(f'ctxh_{i}', 'ctx_stream', f'["m:ch{i}"]', 80 + i, 80 + i, seq_order=80 + i,
+                          subject_id='Henrik', claim_text='[2023-05-13] Henrik: alpha zeta eta.', session_key=f'sch_{i}'))
+            for i in range(8)
+        )
+        # Test recent[:8] when semantic[:8] takes old 2-term items while 8 newer 1-term positive-score items rely on recent[:8]
+        kb_old_sem = tuple(
+            _rec(SlotMeta(f'kbos_{i}', 'kb_omega', f'm:kos{i}', 1 + i, 1 + i, seq_order=1 + i,
+                          subject_id='Henrik', claim_text='[2023-05-01] Henrik: alpha beta.', session_key=f'skos_{i}'))
+            for i in range(8)
+        )
+        kb_new_rec = tuple(
+            _rec(SlotMeta(f'kbnr_{i}', 'kb_omega', f'm:knr{i}', 100 + i, 100 + i, seq_order=100 + i,
+                          subject_id='Henrik', claim_text='[2023-05-20] Henrik: alpha.', session_key=f'sknr_{i}'))
+            for i in range(8)
+        )
+        ctx_old_sem = tuple(
+            _rec(SlotMeta(f'ctxos_{i}', 'ctx_stream', f'["m:cos{i}"]', 1 + i, 1 + i, seq_order=200 + i,
+                          subject_id='Henrik', claim_text='[2023-05-01] Henrik: alpha beta.', session_key=f'scos_{i}'))
+            for i in range(8)
+        )
+        ctx_new_rec = tuple(
+            _rec(SlotMeta(f'ctxnr_{i}', 'ctx_stream', f'["m:cnr{i}"]', 100 + i, 100 + i, seq_order=300 + i,
+                          subject_id='Henrik', claim_text='[2023-05-20] Henrik: alpha.', session_key=f'scnr_{i}'))
+            for i in range(8)
+        )
+        rs_rec8 = net.forward_read(q_pos, DualTrackBankView((*kb_old_sem, *kb_new_rec, *ctx_old_sem, *ctx_new_rec), {}, {}, {}, -1),
+                                   query_text='Henrik alpha beta')
+        for idx_r in range(8):
+            self.assertIn(f'kbnr_{idx_r}', rs_rec8['coarse_candidates'])
+            self.assertIn(f'ctxnr_{idx_r}', rs_rec8['coarse_candidates'])
+        rs_idf8 = net.forward_read(q_pos, DualTrackBankView((*kb_hi, *kb_idf4, *ctx_hi, *ctx_idf4), {}, {}, {}, -1),
+                                   query_text='Henrik alpha zeta eta bravo charlie delta echo')
+        for idx_j in range(4):
+            self.assertIn(f'kbi_{idx_j}', rs_idf8['coarse_candidates'])
+            self.assertIn(f'ctxi_{idx_j}', rs_idf8['coarse_candidates'])
+
+        # (c) Track-scoped _tskey=(track, session_key) + bidirectional same_track_focus (0.55 < rec_lex(ctx_s1_p)=0.671 < rec_lex(kb_s2_mid)=0.720 < 0.75)
+        #     + (d) override_head same-utterance exemption vs cross-turn override:
+        kb_lead = _rec(SlotMeta('kb_lead', 'kb_omega', 'conv-x:t2:user_text', 2, 2, seq_order=20,
+                                subject_id='Henrik', claim_text='[2023-05-08] Henrik: glassblowing kiln craft glaze.', session_key='s1'))
+        kb_dup_s1 = _rec(SlotMeta('kb_dup_s1', 'kb_omega', 'conv-x:t3:user_text', 3, 3, seq_order=21,
+                                  subject_id='Henrik', claim_text='[2023-05-08] Henrik: glassblowing kiln craft glaze.', session_key='s1'))
+        kb_s2_mid = _rec(SlotMeta('kb_s2_mid', 'kb_omega', 'conv-x:t4:user_text', 4, 4, seq_order=22,
+                                  subject_id='Henrik', claim_text='[2023-05-09] Henrik: glassblowing kiln craft.', session_key='s2'))
+        ctx_s1_parent = _rec(SlotMeta('ctx_s1_p', 'ctx_stream', '["conv-x:t1","conv-x:t2"]', 1, 2, seq_order=2,
+                                      subject_id='Henrik', claim_text='[2023-05-08] Henrik: glassblowing kiln craft extra pad.', session_key='s1'))
+        ctx_short_bg = _rec(SlotMeta('ctx_bg', 'ctx_stream', '["conv-x:t8"]', 8, 8, seq_order=8,
+                                     subject_id='Henrik', claim_text='[2023-05-14] Henrik: pottery.', session_key='s8'))
+        kb_newer_turn = _rec(SlotMeta('kb_newer', 'kb_omega', 'conv-x:t9:user_text', 9, 9, seq_order=30,
+                                      subject_id='Henrik', claim_text='[2023-05-15] Henrik: glassblowing kiln.', session_key='s9'))
+        rs_focus = net.forward_read(q_pos, DualTrackBankView((ctx_s1_parent, ctx_short_bg, kb_lead, kb_dup_s1, kb_s2_mid, kb_newer_turn, *many_atoms), {}, {}, {}, -1),
+                                    query_text='What is Henrik glassblowing kiln craft glaze?')
+        self.assertIn('kb_lead', rs_focus['complementary_ids'])
+        self.assertIn('ctx_s1_p', rs_focus['complementary_ids'])
+        self.assertNotIn('kb_dup_s1', rs_focus['complementary_ids'])
+        self.assertNotIn('kb_s2_mid', rs_focus['complementary_ids'])
+        self.assertGreaterEqual(rs_focus['n_active_heads'], 2)
+        # Same-utterance parent/child ('ctx_s1_p', 'kb_lead') is exempted from override_logits, whereas cross-turn ('ctx_s1_p', 'kb_newer') is modeled!
+        self.assertNotIn(('ctx_s1_p', 'kb_lead'), rs_focus['override_logits'])
+        self.assertIn(('ctx_s1_p', 'kb_newer'), rs_focus['override_logits'])
+
+        # (e) Natural locale-independent relative date anchoring, zero benchmark leakage & valid 2-item JSON example in STRUCTURER_HEADER
+        from datetime import date
+        import json as _json
+        from dsh_bridge.nl_structurer import STRUCTURER_HEADER, _anchor_relative_dates
+        d_day = _anchor_relative_dates('Henrik visited a studio yesterday', date(2023, 5, 8))
+        self.assertEqual(d_day, 'Henrik visited a studio yesterday (on 7 May 2023, 2023-05-07)')
+        self.assertEqual(_anchor_relative_dates(d_day, date(2023, 5, 8)), d_day)
+        d_yr = _anchor_relative_dates('Henrik painted a landscape last year', date(2023, 5, 8))
+        self.assertEqual(d_yr, 'Henrik painted a landscape last year (in 2022)')
+        self.assertEqual(_anchor_relative_dates(d_yr, date(2023, 5, 8)), d_yr)
+        self.assertIn('encyclopedic', STRUCTURER_HEADER.system_text)
+        self.assertIn('minified single-line JSON', STRUCTURER_HEADER.system_text)
+        self.assertIn('对话记忆', STRUCTURER_HEADER.core_rules_text)
+        for leaked in ('Caroline', 'LGBTQ', 'counseling certification', '7 May 2023', '2022'):
+            self.assertNotIn(leaked, STRUCTURER_HEADER.system_text)
+            self.assertNotIn(leaked, STRUCTURER_HEADER.core_rules_text)
+        ex_marker = 'Example for casual English dialogue turn'
+        ex_tail = STRUCTURER_HEADER.core_rules_text.split(ex_marker, 1)[1]
+        ex_json_str = ex_tail[ex_tail.index('{"items":'):ex_tail.index(' IMPORTANT:')]
+        ex_parsed = _json.loads(ex_json_str)
+        self.assertEqual(len(ex_parsed['items']), 2)
+        for ex_it in ex_parsed['items']:
+            self.assertEqual(ex_it['turn_id'], 4)
+            self.assertEqual(ex_it['R']['type'], '充分条件')
+            self.assertEqual({sc['role'] for sc in ex_it['scopes']}, {'root_carrier', 'contextual_medium'})
+            self.assertEqual(ex_it['context']['credibility'], '可信')
 
 
 if __name__ == '__main__':

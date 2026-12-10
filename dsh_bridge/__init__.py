@@ -1,4 +1,4 @@
-"""DeepSeek Harness dual-mode bridge package (Rolling Parametric Memory Bridge v2.0)."""
+"""DeepSeek Harness dual-mode bridge package (RPMB-Spec)."""
 
 from __future__ import annotations
 

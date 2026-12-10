@@ -1,7 +1,8 @@
 """预装单元库、D2L 唯一合并权威、监督路由 UnitRouter、侧向抑制 Ω 与 native-slots 读出。"""
 
 from collections import defaultdict
-from contextlib import contextmanager
+from collections.abc import Mapping
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import math
@@ -127,10 +128,10 @@ def _unwrap_base(model):
 
 
 def _base_layers(model):
-    """解码器层列表；同 D2L utils.get_layers 沿 .model 下钻（PeftModel → LoraModel → CausalLM → 骨干）。"""
+    """解码器层列表；沿 .model 和 .language_model 解开 PEFT 与生成模型外壳。"""
     m = _unwrap_base(model)
-    while hasattr(m, 'model'):
-        m = m.model
+    while hasattr(m, 'model') or hasattr(m, 'language_model'):
+        m = m.model if hasattr(m, 'model') else m.language_model
     return m.layers
 
 
@@ -876,7 +877,7 @@ def key_tail_stats(banks, probes):
     }
 
 
-# ---------- Rolling Parametric Memory Bridge v2.0: Ω 视图、唯一合并权威、分片规范化 Jev 路由与整库挂载 ----------
+# ---------- RPMB-Spec: Ω 视图、唯一合并权威、分片规范化 Jev 路由与整库挂载 ----------
 
 @dataclass(frozen=True)
 class OmegaView:
@@ -1019,7 +1020,47 @@ def _resolve_target_and_bias(layers, mod_key, a_mat, b_mat, merged_bias=None):
     return target, a_eff, b_eff
 
 
-MERGE_MODES = ('sum', 'inv_sqrt_k', 'gram_pro', 'gram_plus', 'uass')
+MERGE_MODES = ('sum', 'inv_sqrt_k', 'gram_pro', 'gram_plus', 'uass', 'uass_coh', 'demux_coh')
+DEFAULT_DEMUX_PARAMS = {
+    'kappa_q': 8.0,
+    'eps_ord': 0.35,
+    'beta_cov': 6.5,
+    'z_done': -1.8,
+    'tau_hit': 0.50,
+    'tau_cont': 0.22,
+    'tau_q': 0.22,
+    'tau_lex': 0.56,
+    'n_start_ranks': 4,
+}
+_DEMUX_V2_DEFAULTS = {
+    'kappa_q': 18.0,
+    'eps_ord': 1.05,
+    'beta_cov': 20.0,
+    'z_done': 0.75,
+    'tau_q': 0.11,
+}
+
+
+def _uass_cap_a(a, b, ranks, coherence: bool, gamma_spec: float):
+    with torch.no_grad():
+        qa, ra = torch.linalg.qr(a.T.float())
+        _, rb = torch.linalg.qr(b.T.float())
+        blocks = [rai @ rbi.T for rai, rbi in
+                  zip(ra.split(ranks, dim=1), rb.split(ranks, dim=1), strict=True)]
+        u, sigma, vh = torch.linalg.svd(ra @ rb.T, full_matrices=False)
+        if coherence:
+            e_out = sum((mi.T @ u).square().sum(dim=0) for mi in blocks)
+            e_in = sum((mi @ vh.T).square().sum(dim=0) for mi in blocks)
+            m_out = torch.stack([torch.linalg.vector_norm(mi.T @ u, dim=0) for mi in blocks]).amax(dim=0)
+            m_in = torch.stack([torch.linalg.vector_norm(mi @ vh.T, dim=0) for mi in blocks]).amax(dim=0)
+            s_max = torch.maximum(torch.maximum(m_out, m_in), torch.maximum(e_out, e_in) / (sigma + 1e-8))
+        else:
+            s_max = torch.stack([torch.linalg.matrix_norm(mi, ord=2) for mi in blocks]).max()
+        cap = float(gamma_spec) * s_max
+        # Apply only the correction in the detached QR subspace.
+        basis = qa @ u
+        correction = basis * ((cap / (sigma + 1e-8)).clamp_max(1) - 1)
+    return (a.float() + ((a.float() @ basis) @ correction.T)).to(a.dtype)
 
 
 def merge_unit_deltas(unit_deltas, *, mode='sum', gamma_spec=1.05):
@@ -1047,35 +1088,32 @@ def merge_unit_deltas(unit_deltas, *, mode='sum', gamma_spec=1.05):
     merged_lora = {}
     for mod_key in mod_keys:
         pairs = [ld[mod_key] for ld, _ in unit_deltas if mod_key in ld]
-        a, b = (torch.cat(factors, dim=0) for factors in zip(*pairs, strict=True))
         k = len(pairs)
-        if k > 1 and mode == 'inv_sqrt_k':
-            a = a / math.sqrt(k)
-        elif k > 1 and mode != 'sum':
-            with torch.autocast(device_type=a.device.type, enabled=False):
-                if mode in ('gram_pro', 'gram_plus'):
-                    with torch.no_grad():
-                        af, bf = a.float(), b.float()
-                        total = ((af @ af.T) * (bf @ bf.T)).sum().clamp_min(0)
-                        diagonal = sum(((ai.float() @ ai.float().T) * (bi.float() @ bi.float().T)).sum()
-                                       for ai, bi in pairs)
-                        budget = 1 + 0.5 * math.log(k) if mode == 'gram_plus' else 1.0
-                        scale = ((budget * (diagonal.clamp_min(0) + 1e-8)) / (total + 1e-8)).sqrt().clamp_max(1)
-                    a = a * scale
-                else:
-                    with torch.no_grad():
-                        qa, ra = torch.linalg.qr(a.T.float())
-                        _, rb = torch.linalg.qr(b.T.float())
-                        ranks = [ai.shape[0] for ai, _ in pairs]
-                        cap = float(gamma_spec) * torch.stack([
-                            torch.linalg.matrix_norm(rai @ rbi.T, ord=2)
-                            for rai, rbi in zip(ra.split(ranks, dim=1), rb.split(ranks, dim=1), strict=True)
-                        ]).max()
-                        u, sigma, _ = torch.linalg.svd(ra @ rb.T, full_matrices=False)
-                        # Apply only the correction in the detached QR subspace.
-                        basis = qa @ u
-                        correction = basis * ((cap / (sigma + 1e-8)).clamp_max(1) - 1)
-                    a = (a.float() + ((a.float() @ basis) @ correction.T)).to(a.dtype)
+        if k > 1 and mode == 'demux_coh' and mod_key.endswith('mlp.down_proj') and all(ai.shape[0] >= 24 for ai, _ in pairs):
+            sem_pairs = [(ai[:-16], bi[:-16]) for ai, bi in pairs]
+            a_sem, b_sem = (torch.cat(factors, dim=0) for factors in zip(*sem_pairs, strict=True))
+            if any(ai.shape[0] != 32 for ai, _ in pairs):
+                with torch.autocast(device_type=a_sem.device.type, enabled=False):
+                    a_sem = _uass_cap_a(a_sem, b_sem, [ai.shape[0] for ai, _ in sem_pairs], True, gamma_spec)
+            a = torch.cat([a_sem, *(ai[-16:] for ai, _ in pairs)], dim=0)
+            b = torch.cat([b_sem, *(bi[-16:] for _, bi in pairs)], dim=0)
+        else:
+            a, b = (torch.cat(factors, dim=0) for factors in zip(*pairs, strict=True))
+            if k > 1 and mode == 'inv_sqrt_k':
+                a = a / math.sqrt(k)
+            elif k > 1 and mode != 'sum':
+                with torch.autocast(device_type=a.device.type, enabled=False):
+                    if mode in ('gram_pro', 'gram_plus'):
+                        with torch.no_grad():
+                            af, bf = a.float(), b.float()
+                            total = ((af @ af.T) * (bf @ bf.T)).sum().clamp_min(0)
+                            diagonal = sum(((ai.float() @ ai.float().T) * (bi.float() @ bi.float().T)).sum()
+                                           for ai, bi in pairs)
+                            budget = 1 + 0.5 * math.log(k) if mode == 'gram_plus' else 1.0
+                            scale = ((budget * (diagonal.clamp_min(0) + 1e-8)) / (total + 1e-8)).sqrt().clamp_max(1)
+                        a = a * scale
+                    else:
+                        a = _uass_cap_a(a, b, [ai.shape[0] for ai, _ in pairs], mode in ('uass_coh', 'demux_coh'), gamma_spec)
         merged_lora[mod_key] = (a, b)
     for b_key, (ba, bb) in bias_dict.items():
         if b_key not in merged_lora:
@@ -1083,21 +1121,633 @@ def merge_unit_deltas(unit_deltas, *, mode='sum', gamma_spec=1.05):
     return merged_lora, (bias_dict if bias_dict else tensor_bias)
 
 
+class DemuxSlotController:
+    """逐词步跨槽竞争动态选槽解复用控制器（后半层逐词语义解复用 + 单跨度防自环双词元续写 + 3 态锁槽自动机）。"""
+
+    def __init__(self, base_model, layer_loras: Mapping[int, tuple[torch.Tensor, torch.Tensor]], n_slots: int, *,
+                 params=None, resp_start: int | None = None,
+                 layer_biases: Mapping[int, tuple[torch.Tensor, torch.Tensor]] | None = None):
+        if isinstance(n_slots, bool) or int(n_slots) < 1:
+            raise ValueError(f'n_slots 必须为正整数：{n_slots}')
+        self.n_slots = int(n_slots)
+        self.params = dict(DEFAULT_DEMUX_PARAMS)
+        explicit_param_keys: set[str] = set()
+        if params is not None:
+            for k, v in dict(params).items():
+                if k in self.params:
+                    self.params[k] = v
+                    explicit_param_keys.add(k)
+        nst_raw = self.params.get('n_start_ranks', 4)
+        nst = max(1, min(15, int(round(float(nst_raw.detach().cpu() if torch.is_tensor(nst_raw) else nst_raw)))))
+        self._nst = nst
+        self._nc = 16 - nst
+
+        base_lm = _unwrap_base(base_model)
+        if hasattr(base_lm, 'get_base_model') and callable(base_lm.get_base_model):
+            base_lm = base_lm.get_base_model()
+        out_emb = base_lm.get_output_embeddings() if hasattr(base_lm, 'get_output_embeddings') else None
+        self._unembed = (out_emb.weight if out_emb is not None else base_lm.lm_head.weight).detach()
+        backbone = base_lm
+        while hasattr(backbone, 'model') or hasattr(backbone, 'language_model'):
+            backbone = backbone.model if hasattr(backbone, 'model') else backbone.language_model
+        norm = getattr(backbone, 'norm', None)
+        w = getattr(norm, 'weight', None)
+        if w is None:
+            self._inv_rms = torch.ones(self._unembed.shape[1], device=self._unembed.device, dtype=torch.float32)
+        else:
+            w = w.detach().float()
+            if str(getattr(getattr(base_lm, 'config', None), 'model_type', '')).startswith('qwen3_5'):
+                w = 1.0 + w
+            self._inv_rms = d2l_run.tikhonov_inv_rms(w)
+        in_emb = base_lm.get_input_embeddings() if hasattr(base_lm, 'get_input_embeddings') else None
+        if in_emb is None:
+            in_emb = getattr(backbone, 'embed_tokens', None) or getattr(backbone, 'embed', None)
+        self._in_emb = in_emb
+        self._n_base_layers = len(getattr(backbone, 'layers', ()))
+
+        loras = {int(l): pair for l, pair in layer_loras.items()}
+        biases = {int(l): pair for l, pair in layer_biases.items()} if layer_biases is not None else None
+        lex_total = 16 * self.n_slots
+        r_base = min((int(a.shape[0]) for a, _ in loras.values() if a.shape[0] > 0), default=0)
+        if loras and r_base >= lex_total:
+            if r_base >= 32 * self.n_slots:
+                sem_end = 16 * self.n_slots + ((r_base - 32 * self.n_slots) // 8) * 8
+                lex_end = sem_end + lex_total
+            else:
+                sem_end, lex_end = r_base - lex_total, r_base
+            has_lex = True
+        else:
+            sem_end = lex_end = None
+            has_lex = False
+
+        can_demux_sem = bool(self.n_slots >= 2 and has_lex and sem_end == 16 * self.n_slots)
+        self._static: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._bias_tail: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._sem_a: dict[int, torch.Tensor] = {}
+        self._sem_b: dict[int, torch.Tensor] = {}
+        self._a_start: dict[int, torch.Tensor] = {}
+        self._b_start: dict[int, torch.Tensor] = {}
+        self._a_cont: dict[int, torch.Tensor] = {}
+        self._b_cont: dict[int, torch.Tensor] = {}
+        all_layers = sorted({*loras, *(biases or ())})
+        first_pair = next(iter(loras.values()), next(iter((biases or {}).values()), None))
+        self._d_out = int(first_pair[1].shape[1]) if first_pair is not None else int(self._unembed.shape[1])
+
+        for l in all_layers:
+            sa_parts, sb_parts = [], []
+            tail_a, tail_b = [], []
+            if l in loras:
+                a_l, b_l = loras[l]
+                if has_lex and a_l.shape[0] >= lex_end:
+                    if sem_end > 0:
+                        a_sem_l, b_sem_l = a_l[:sem_end], b_l[:sem_end]
+                        if can_demux_sem:
+                            self._sem_a[l] = a_sem_l.view(self.n_slots, 16, -1)
+                            self._sem_b[l] = b_sem_l.view(self.n_slots, 16, -1)
+                            with torch.autocast(device_type=a_sem_l.device.type, enabled=False):
+                                a_sem_stat = _uass_cap_a(a_sem_l, b_sem_l, [16] * self.n_slots, True, 1.05)
+                            sa_parts.append(a_sem_stat)
+                            sb_parts.append(b_sem_l)
+                        else:
+                            sa_parts.append(a_sem_l)
+                            sb_parts.append(b_sem_l)
+                    if a_l.shape[0] > lex_end:
+                        tail_a.append(a_l[lex_end:])
+                        tail_b.append(b_l[lex_end:])
+                    a_lex = a_l[sem_end:lex_end].view(self.n_slots, 16, -1)
+                    b_lex = b_l[sem_end:lex_end].view(self.n_slots, 16, -1)
+                    self._a_start[l], self._b_start[l] = a_lex[:, :self._nst, :], b_lex[:, :self._nst, :]
+                    self._a_cont[l], self._b_cont[l] = a_lex[:, self._nst:, :], b_lex[:, self._nst:, :]
+                elif a_l.shape[0] > 0:
+                    sa_parts.append(a_l)
+                    sb_parts.append(b_l)
+            if biases is not None and l in biases:
+                ba, bb = biases[l]
+                if ba is not None and bb is not None and ba.shape[0] > 0:
+                    ref_a = sa_parts[0] if sa_parts else (tail_a[0] if tail_a else None)
+                    ref_b = sb_parts[0] if sb_parts else (tail_b[0] if tail_b else None)
+                    if ref_a is not None:
+                        ba = ba.to(device=ref_a.device, dtype=ref_a.dtype)
+                        bb = bb.to(device=ref_b.device, dtype=ref_b.dtype)
+                    tail_a.append(ba)
+                    tail_b.append(bb)
+            if tail_a:
+                ta = tail_a[0] if len(tail_a) == 1 else torch.cat(tail_a, dim=0)
+                tb = tail_b[0] if len(tail_b) == 1 else torch.cat(tail_b, dim=0)
+                self._bias_tail[l] = (ta, tb)
+                sa_parts.append(ta)
+                sb_parts.append(tb)
+            if sa_parts:
+                self._static[l] = (
+                    sa_parts[0] if len(sa_parts) == 1 else torch.cat(sa_parts, dim=0),
+                    sb_parts[0] if len(sb_parts) == 1 else torch.cat(sb_parts, dim=0),
+                )
+
+        lex_layers = sorted(self._b_start)
+        nz_start = [l for l in lex_layers if float(self._b_start[l].detach().float().norm().item()) > 1e-7]
+        nz_cont_b = [l for l in lex_layers if float(self._b_cont[l].detach().float().norm().item()) > 1e-7]
+        nz_cont_a = [l for l in lex_layers if float(self._a_cont[l].detach().float().norm().item()) > 1e-7]
+        if nz_start or nz_cont_b:
+            self.anchor_layer: int | None = min([*nz_start, *nz_cont_b])
+        elif len(nz_cont_a) == 1 and (nz_cont_a[0] + 1) in self._b_start and self._a_cont[nz_cont_a[0]].shape[-1] >= self._d_out:
+            self.anchor_layer = nz_cont_a[0] + 1
+        elif nz_cont_a:
+            self.anchor_layer = min(nz_cont_a)
+        elif lex_layers and any(self._b_start[l].requires_grad or self._b_cont[l].requires_grad for l in lex_layers):
+            target_anc = (self._n_base_layers - 5) if self._n_base_layers >= 6 else lex_layers[0]
+            self.anchor_layer = next((l for l in lex_layers if l >= target_anc), lex_layers[0])
+        else:
+            self.anchor_layer = None
+
+        l_key = (self.anchor_layer - 1) if self.anchor_layer is not None else -1
+        has_key_layer = (
+            self.anchor_layer is not None
+            and l_key in self._a_cont
+            and float(self._a_cont[l_key].detach().float().norm().item()) > 1e-7
+            and float(self._b_cont[l_key].detach().float().norm().item()) <= 1e-7
+            and float(self._b_start[l_key].detach().float().norm().item()) <= 1e-7
+            and self._a_cont[l_key].shape[-1] >= self._d_out
+        )
+        if has_key_layer:
+            self.cont_layers = tuple(
+                l for l in lex_layers
+                if l >= self.anchor_layer
+                and (float(self._b_cont[l].detach().float().norm().item()) > 1e-7 or self._b_cont[l].requires_grad)
+            )
+        else:
+            self.cont_layers = tuple(l for l in nz_cont_a if self.anchor_layer is not None and l >= self.anchor_layer)
+        self.start_layers = tuple(l for l in lex_layers if self.anchor_layer is not None and l >= self.anchor_layer)
+        self._start_set = frozenset(self.start_layers)
+        self._cont_set = frozenset(self.cont_layers)
+        if self.start_layers:
+            self._w_cr = torch.stack([self._b_start[l].detach().float().norm(dim=-1) for l in self.start_layers], dim=0).amax(dim=0).cpu()
+            self._b_start_unit = {l: F.normalize(self._b_start[l].detach().float(), dim=-1) for l in self.start_layers}
+        else:
+            self._w_cr = torch.zeros((self.n_slots, self._nst), dtype=torch.float32)
+            self._b_start_unit = {}
+
+        self._k_cont_cur: torch.Tensor | None = None
+        self._k_cont_prev: torch.Tensor | None = None
+        self._k_cont_has_prev: torch.Tensor | None = None
+        self._cont_key_active: torch.Tensor | None = None
+        if has_key_layer:
+            ak = self._a_cont[l_key].detach().float()
+            k_cur_raw = ak[:, :, :self._d_out]
+            if self.cont_layers:
+                b_cmax = torch.stack([self._b_cont[l].detach().float().norm(dim=-1) for l in self.cont_layers], dim=0).amax(dim=0)
+                b_req = any(self._b_cont[l].requires_grad for l in self.cont_layers)
+            else:
+                b_cmax = torch.zeros((self.n_slots, self._nc), device=ak.device, dtype=torch.float32)
+                b_req = False
+            ka = (k_cur_raw.norm(dim=-1) > 0.50) & ((b_cmax > 1e-6) | b_req)
+            self._cont_key_active = ka.cpu()
+            self._k_cont_cur = F.normalize(k_cur_raw, dim=-1).cpu()
+            if ak.shape[-1] >= 2 * self._d_out:
+                kp_raw = ak[:, :, self._d_out:2 * self._d_out]
+                self._k_cont_has_prev = (kp_raw.norm(dim=-1) > 0.50).float().cpu()
+                self._k_cont_prev = F.normalize(kp_raw, dim=-1).cpu()
+            else:
+                self._k_cont_has_prev = torch.zeros((self.n_slots, self._nc), dtype=torch.float32)
+                self._k_cont_prev = torch.zeros((self.n_slots, self._nc, self._d_out), dtype=torch.float32)
+        if self._k_cont_cur is not None:
+            for k_v2, v_v2 in _DEMUX_V2_DEFAULTS.items():
+                if k_v2 not in explicit_param_keys:
+                    self.params[k_v2] = v_v2
+
+        if self.anchor_layer is None:
+            self.route_layer: int | None = None
+        else:
+            cand_r = max(0, min(self.anchor_layer, self._n_base_layers // 2))
+            self.route_layer = cand_r if (self.n_slots >= 2 and cand_r in self._sem_a) else self.anchor_layer
+
+        self.cov_state = torch.zeros((self.n_slots, self._nst), dtype=torch.float32)
+        self._committed_slot = torch.zeros(self.n_slots, dtype=torch.float32)
+        self._pending_slot = torch.zeros(self.n_slots, dtype=torch.float32)
+        self._used_cont = torch.zeros((self.n_slots, self._nc), dtype=torch.float32)
+        self._span_open = torch.zeros(self.n_slots, dtype=torch.float32)
+        self._prev_alpha = torch.ones(self.n_slots, dtype=torch.float32)
+        self._prev_e_hat: torch.Tensor | None = None
+        self._is_final_prefill = True
+        self._in_decode = False
+        self._explicit_resp_start = None if resp_start is None else int(resp_start)
+        self._cur_input_ids: torch.Tensor | None = None
+        self._step_cache = None
+
+    def _param(self, name: str, device):
+        val = self.params[name]
+        return val.to(device=device, dtype=torch.float32) if torch.is_tensor(val) else float(val)
+
+    def _zero_turn_state(self):
+        self.cov_state.zero_()
+        self._committed_slot.zero_()
+        self._pending_slot.zero_()
+        self._used_cont.zero_()
+        self._span_open.zero_()
+        self._prev_alpha.fill_(1.0)
+        self._prev_e_hat = None
+
+    def reset(self, resp_start: int | None = None):
+        self._zero_turn_state()
+        self._in_decode = False
+        self._explicit_resp_start = None if resp_start is None else int(resp_start)
+        self._step_cache = None
+
+    def set_prefill_window(self, is_final_prefill: bool):
+        self._is_final_prefill = bool(is_final_prefill)
+
+    def observe_forward(self, stack: ExitStack, resp_start: int | None = None, *, batch_row: int = 0):
+        saved = None
+        if resp_start is not None:
+            saved = (
+                self._explicit_resp_start, self.cov_state.clone(), self._in_decode,
+                self._committed_slot.clone(), self._pending_slot.clone(), self._used_cont.clone(),
+                self._span_open.clone(), self._prev_alpha.clone(),
+                None if self._prev_e_hat is None else self._prev_e_hat.clone(),
+            )
+            self.reset(resp_start=int(resp_start))
+        handle = None
+        if self._in_emb is not None:
+            def _pre_hook(_mod, inp):
+                if _BYPASS_LORA.get():
+                    return
+                ids = inp[0] if inp else None
+                if torch.is_tensor(ids) and not ids.is_floating_point():
+                    ids = ids.detach()
+                    self._cur_input_ids = ids[batch_row if batch_row < ids.shape[0] else 0] if ids.dim() >= 2 else ids
+                else:
+                    self._cur_input_ids = None
+                self._step_cache = None
+            handle = self._in_emb.register_forward_pre_hook(_pre_hook)
+
+        def _cleanup():
+            if handle is not None:
+                handle.remove()
+            self._cur_input_ids = None
+            self._step_cache = None
+            if saved is not None:
+                (
+                    self._explicit_resp_start, self.cov_state, self._in_decode,
+                    self._committed_slot, self._pending_slot, self._used_cont,
+                    self._span_open, self._prev_alpha, self._prev_e_hat,
+                ) = saved
+
+        stack.callback(_cleanup)
+
+    def _compute_step_cache(self, x_f: torch.Tensor):
+        t_len, dev = int(x_f.shape[0]), x_f.device
+        if self._explicit_resp_start is not None:
+            r_start, mode_tag = min(t_len, max(0, int(self._explicit_resp_start))), 'full'
+        elif not self._is_final_prefill:
+            self._in_decode = False
+            self._zero_turn_state()
+            return (t_len, None, None, None, None)
+        elif t_len > 1 or not self._in_decode:
+            self._zero_turn_state()
+            r_start, self._in_decode, mode_tag = t_len - 1, True, 'prefill_final'
+        else:
+            r_start, mode_tag = 0, 'decode'
+
+        t_ans = t_len - r_start
+        if t_ans <= 0:
+            return (r_start, None, None, None, None)
+
+        x_ans = x_f[r_start:t_len]
+        x_hat_ans = x_ans / torch.sqrt((x_ans * x_ans).sum(dim=-1, keepdim=True) + 1e-12)
+        e_hat = None
+        if self._cur_input_ids is not None and self._cur_input_ids.shape[0] >= t_len:
+            ids_ans = self._cur_input_ids[r_start:t_len].to(device=self._unembed.device, dtype=torch.long)
+            u_raw = self._unembed[ids_ans].float()
+            u_rms = u_raw * torch.rsqrt(u_raw.square().mean(dim=-1, keepdim=True).clamp_min(1e-6))
+            e_hat = F.normalize(u_rms * self._inv_rms.to(device=u_rms.device, dtype=torch.float32), dim=-1).to(dev, torch.float32)
+        cos_tcr = None
+        if e_hat is not None and self.start_layers:
+            cos_tcr = torch.stack([
+                torch.einsum('th,crh->tcr', e_hat, self._b_start_unit[l].to(dev, torch.float32))
+                for l in self.start_layers
+            ], dim=0).amax(dim=0)
+
+        w_cr = self._w_cr.to(dev, torch.float32)
+        w_active = (w_cr > 1e-5).float()
+        tau_hit = self._param('tau_hit', dev)
+
+        if self._k_cont_cur is None:
+            u_cur = (torch.zeros((self.n_slots, self._nst), device=dev, dtype=torch.float32)
+                     if mode_tag == 'full' else self.cov_state.to(dev, torch.float32))
+            u_list, h_max_list = [], []
+            for m in range(t_ans):
+                is_emitted = (mode_tag == 'decode') or (mode_tag == 'full' and m > 0)
+                if is_emitted and cos_tcr is not None:
+                    h_cr = w_active * torch.sigmoid(18.0 * (cos_tcr[m] - tau_hit))
+                    u_cur = torch.maximum(u_cur, h_cr)
+                else:
+                    h_cr = torch.zeros_like(u_cur)
+                u_list.append(u_cur)
+                h_max_list.append(h_cr.amax(dim=-1))
+            u_seq = torch.stack(u_list, dim=0)
+            h_max_seq = torch.stack(h_max_list, dim=0)
+            if mode_tag != 'full':
+                self.cov_state = u_cur.detach().cpu()
+
+            u_bar = (u_seq * w_cr.unsqueeze(0)).sum(dim=-1) / (w_cr.sum(dim=-1).unsqueeze(0) + 1e-6)
+            if self.route_layer == self.anchor_layer and self.anchor_layer in self._a_cont:
+                a_cont_anc = self._a_cont[self.anchor_layer].to(dev, torch.float32)
+                s_cont_dot = torch.einsum('td,crd->tcr', x_hat_ans, a_cont_anc).amax(dim=-1)
+            else:
+                s_cont_dot = torch.zeros((t_ans, self.n_slots), device=dev, dtype=torch.float32)
+            s_cont = s_cont_dot + 0.20 * h_max_seq
+            p_mid = torch.sigmoid(20.0 * (s_cont.amax(dim=-1, keepdim=True) - self._param('tau_cont', dev)))
+            alpha_cont = (24.0 * s_cont).softmax(dim=-1)
+
+            if self.route_layer == self.anchor_layer:
+                a_s_anc = self._a_start[self.anchor_layer].to(dev, torch.float32)
+                b_s_anc = self._b_start[self.anchor_layer].to(dev, torch.float32)
+                supp = 1.0 - 0.85 * u_seq
+                proj_anc = torch.einsum('td,crd->tcr', x_hat_ans, a_s_anc) * supp
+                v_anc = torch.einsum('tcr,cro->tco', proj_anc, b_s_anc)
+                v_norm = torch.sqrt((v_anc * v_anc).sum(dim=-1) + 1e-12) - 1e-6
+                b_row_sq = (b_s_anc * b_s_anc).sum(dim=-1)
+                b_frob = torch.sqrt((supp.square() * b_row_sq.unsqueeze(0)).sum(dim=-1) + 1e-12)
+                q_tilde = v_norm / (0.5 * b_frob + 1e-6)
+            else:
+                sa_r = self._sem_a[self.route_layer].to(dev, torch.float32)
+                sb_r = self._sem_b[self.route_layer].to(dev, torch.float32)
+                v_r = torch.einsum('tcr,cro->tco', torch.einsum('td,crd->tcr', x_hat_ans, sa_r), sb_r)
+                vn_r = torch.sqrt((v_r * v_r).sum(dim=-1) + 1e-12) - 1e-6
+                bf_r = torch.sqrt((sb_r * sb_r).sum(dim=(-2, -1)) / max(1.0, float(sb_r.shape[1])) + 1e-12)
+                q_tilde = vn_r / (0.5 * bf_r.unsqueeze(0) + 1e-6)
+
+            ord_vec = torch.arange(self.n_slots - 1, -1, -1, device=dev, dtype=torch.float32).unsqueeze(0)
+            z_start = (self._param('kappa_q', dev) * (q_tilde - q_tilde.mean(dim=-1, keepdim=True))
+                       + self._param('eps_ord', dev) * ord_vec
+                       - self._param('beta_cov', dev) * u_bar)
+            z_done = self._param('z_done', dev)
+            z_done_col = z_done.expand(t_ans, 1) if torch.is_tensor(z_done) else torch.full((t_ans, 1), z_done, device=dev, dtype=torch.float32)
+            alpha_start = F.softmax(torch.cat([z_start, z_done_col], dim=-1), dim=-1)[:, :-1]
+            alpha_start_eff = (1.0 - p_mid) * alpha_start
+            alpha_slot = p_mid * alpha_cont + alpha_start_eff
+            return (r_start, u_seq, p_mid, alpha_start_eff, {
+                'alpha_slot': alpha_slot, 'alpha_cont': alpha_cont,
+                'alpha_start': alpha_start, 'h_max': h_max_seq,
+            })
+
+        kappa_q = self._param('kappa_q', dev)
+        eps_ord = self._param('eps_ord', dev)
+        beta_cov = self._param('beta_cov', dev)
+        tau_q = self._param('tau_q', dev)
+        tau_lex = self._param('tau_lex', dev)
+        z_done_p = self._param('z_done', dev)
+        z_d = z_done_p.reshape(1) if torch.is_tensor(z_done_p) else torch.tensor([z_done_p], device=dev, dtype=torch.float32)
+        ord_vec = torch.arange(self.n_slots - 1, -1, -1, device=dev, dtype=torch.float32)
+
+        kc = self._k_cont_cur.to(dev, torch.float32)
+        kp = self._k_cont_prev.to(dev, torch.float32)
+        hp = self._k_cont_has_prev.to(dev, torch.float32)
+        ka = self._cont_key_active.to(dev)
+        ka_f = ka.float()
+
+        use_start_q = False
+        q_all = None
+        if self.n_slots == 1:
+            q_all = torch.ones((t_ans, 1), device=dev, dtype=torch.float32)
+        elif self.route_layer in self._a_start and float(self._b_start[self.route_layer].detach().float().norm().item()) > 1e-7:
+            use_start_q = True
+            a_s_r = self._a_start[self.route_layer].to(dev, torch.float32)
+            b_s_r = self._b_start[self.route_layer].to(dev, torch.float32)
+            ab_row_sq_r = (a_s_r * a_s_r).sum(dim=-1) * (b_s_r * b_s_r).sum(dim=-1)
+            sqrt_din_r = math.sqrt(max(1.0, float(a_s_r.shape[-1])))
+        elif self.route_layer in self._sem_a:
+            sa_r = self._sem_a[self.route_layer].to(dev, torch.float32)
+            sb_r = self._sem_b[self.route_layer].to(dev, torch.float32)
+            v_r = torch.einsum('tcr,cro->tco', torch.einsum('td,crd->tcr', x_hat_ans, sa_r), sb_r)
+            vn_r = torch.sqrt((v_r * v_r).sum(dim=-1) + 1e-12) - 1e-6
+            op_frob = torch.sqrt(((sa_r * sa_r).sum(dim=-1) * (sb_r * sb_r).sum(dim=-1)).sum(dim=-1) + 1e-12)
+            q_all = math.sqrt(max(1.0, float(sa_r.shape[-1]))) * vn_r / (op_frob.unsqueeze(0) + 1e-6)
+        else:
+            q_all = torch.full((t_ans, self.n_slots), 1.0, device=dev, dtype=torch.float32)
+
+        if mode_tag == 'full':
+            u_cur = torch.zeros((self.n_slots, self._nst), device=dev, dtype=torch.float32)
+            c_done = torch.zeros(self.n_slots, device=dev, dtype=torch.float32)
+            p_pend = torch.zeros(self.n_slots, device=dev, dtype=torch.float32)
+            u_cont = torch.zeros((self.n_slots, self._nc), device=dev, dtype=torch.float32)
+            sp_open = torch.zeros(self.n_slots, device=dev, dtype=torch.float32)
+            prev_a = torch.ones(self.n_slots, device=dev, dtype=torch.float32)
+            prev_e = None
+        else:
+            u_cur = self.cov_state.to(dev, torch.float32)
+            c_done = self._committed_slot.to(dev, torch.float32)
+            p_pend = self._pending_slot.to(dev, torch.float32)
+            u_cont = self._used_cont.to(dev, torch.float32)
+            sp_open = self._span_open.to(dev, torch.float32)
+            prev_a = self._prev_alpha.to(dev, torch.float32)
+            prev_e = None if self._prev_e_hat is None else self._prev_e_hat.to(dev, torch.float32)
+
+        u_list, g_cont_list, g_start_list, alpha_start_eff_list, alpha_slot_list, gamma_list = [], [], [], [], [], []
+        zeros_cr = torch.zeros((self.n_slots, self._nc), device=dev, dtype=torch.float32)
+        for m in range(t_ans):
+            is_emitted = (mode_tag == 'decode') or (mode_tag == 'full' and m > 0)
+            if not is_emitted:
+                g_cont = torch.zeros((), device=dev, dtype=torch.float32)
+                g_start = torch.ones((), device=dev, dtype=torch.float32)
+                gamma_cr = zeros_cr
+                slot_from_cont = torch.zeros(self.n_slots, device=dev, dtype=torch.float32)
+            else:
+                prev_gate = ((prev_a - 0.12) / 0.16).clamp(0.0, 1.0).unsqueeze(-1) if self.n_slots >= 2 else 1.0
+                if cos_tcr is not None:
+                    h_cr = prev_gate * w_active * torch.sigmoid(18.0 * (cos_tcr[m] - tau_hit))
+                else:
+                    h_cr = torch.zeros_like(u_cur)
+                if self.n_slots >= 2:
+                    u_cur = torch.maximum(u_cur, h_cr)
+                h_slot = h_cr.amax(dim=-1)
+
+                span_cand = (1.0 - c_done) * torch.maximum(sp_open, h_slot) if self.n_slots >= 2 else torch.maximum(sp_open, h_slot)
+                if e_hat is not None:
+                    cos_c = torch.einsum('h,crh->cr', e_hat[m], kc)
+                    cos_p = torch.einsum('h,crh->cr', prev_e, kp) if prev_e is not None else torch.zeros_like(cos_c)
+                    s_lex = (1.0 - 0.25 * hp) * cos_c + 0.25 * hp * cos_p
+                    avail = (1.0 - u_cont).clamp(0.0, 1.0)
+                    act_cr = span_cand.unsqueeze(-1) * avail * ka_f * torch.sigmoid(24.0 * (s_lex - tau_lex))
+                    p_cont = act_cr.amax()
+                    elig = ka & (avail > 0.01) & (span_cand.unsqueeze(-1) > 1e-3)
+                    if bool(elig.any()):
+                        ell_f = (s_lex + 0.15 * sp_open.unsqueeze(-1) + (1.0 / 28.0) * torch.log(avail.clamp_min(1e-6))).masked_fill(~elig, -1e4)
+                        gamma_cr = F.softmax(28.0 * ell_f.view(-1), dim=0).view(self.n_slots, self._nc)
+                        win_cr = F.softmax(80.0 * ell_f.view(-1), dim=0).view(self.n_slots, self._nc)
+                    else:
+                        gamma_cr = win_cr = zeros_cr
+                else:
+                    p_cont = torch.zeros((), device=dev, dtype=torch.float32)
+                    gamma_cr = win_cr = zeros_cr
+                slot_from_cont = gamma_cr.sum(dim=-1)
+
+                p_end = (1.0 - p_cont) * torch.maximum(sp_open.amax(), h_slot.amax())
+                if self.n_slots >= 2:
+                    c_done = torch.maximum(c_done, p_end * torch.maximum(p_pend, h_slot))
+                u_cont = (1.0 - p_end) * (u_cont + p_cont * win_cr).clamp(0.0, 1.0)
+                p_pend = torch.maximum((1.0 - p_end) * p_pend, p_cont * torch.maximum(slot_from_cont, h_slot))
+                sp_open = p_cont * slot_from_cont
+                g_cont = p_cont
+                g_start = (1.0 - p_cont) * (1.0 - p_end)
+                if e_hat is not None:
+                    prev_e = e_hat[m]
+
+            if self.n_slots >= 2:
+                if use_start_q:
+                    supp_m = 1.0 - 0.85 * u_cur
+                    proj_m = torch.einsum('d,crd->cr', x_hat_ans[m], a_s_r) * supp_m
+                    v_m = torch.einsum('cr,cro->co', proj_m, b_s_r)
+                    vn_m = torch.sqrt((v_m * v_m).sum(dim=-1) + 1e-12) - 1e-6
+                    op_frob_m = torch.sqrt((supp_m.square() * ab_row_sq_r).sum(dim=-1) + 1e-12)
+                    snr_m = sqrt_din_r * vn_m / (op_frob_m + 1e-6)
+                else:
+                    snr_m = q_all[m]
+                q_sat = torch.tanh(0.20 * snr_m)
+                g_ord = torch.sigmoid(24.0 * (q_sat - tau_q))
+                z_ready = kappa_q * (q_sat - tau_q) + eps_ord * g_ord * (1.0 - c_done) * ord_vec - beta_cov * c_done
+                alpha_ready = F.softmax(torch.cat([z_ready, z_d], dim=0), dim=0)[:-1]
+                alpha_slot_m = g_cont * slot_from_cont + (1.0 - g_cont) * alpha_ready
+            else:
+                alpha_slot_m = torch.ones(1, device=dev, dtype=torch.float32)
+            prev_a = alpha_slot_m
+
+            u_list.append(u_cur)
+            g_cont_list.append(g_cont)
+            g_start_list.append(g_start)
+            alpha_start_eff_list.append(g_start * alpha_slot_m)
+            alpha_slot_list.append(alpha_slot_m)
+            gamma_list.append(gamma_cr)
+
+        if mode_tag != 'full':
+            self.cov_state = u_cur.detach().cpu()
+            self._committed_slot = c_done.detach().cpu()
+            self._pending_slot = p_pend.detach().cpu()
+            self._used_cont = u_cont.detach().cpu()
+            self._span_open = sp_open.detach().cpu()
+            self._prev_alpha = prev_a.detach().cpu()
+            self._prev_e_hat = None if prev_e is None else prev_e.detach().cpu()
+
+        u_seq = torch.stack(u_list, dim=0)
+        p_mid = torch.stack(g_cont_list, dim=0).unsqueeze(-1)
+        g_start_seq = torch.stack(g_start_list, dim=0).unsqueeze(-1)
+        alpha_start_eff = torch.stack(alpha_start_eff_list, dim=0)
+        alpha_slot_seq = torch.stack(alpha_slot_list, dim=0)
+        gamma_cr_seq = torch.stack(gamma_list, dim=0)
+        return (r_start, u_seq, p_mid, alpha_start_eff, {
+            'alpha_slot': alpha_slot_seq, 'g_start': g_start_seq, 'gamma_cr': gamma_cr_seq,
+        })
+
+    def eval_layer(self, layer_idx: int, x_f: torch.Tensor) -> torch.Tensor:
+        orig_dim = x_f.dim()
+        if orig_dim == 3:
+            if x_f.shape[0] != 1:
+                raise ValueError(f'DemuxSlotController.eval_layer 仅支持单样本输入，收到 batch={x_f.shape[0]}')
+            x_2d = x_f[0].float()
+        elif orig_dim == 2:
+            x_2d = x_f.float()
+        else:
+            raise ValueError(f'DemuxSlotController.eval_layer 期望 2D/3D 张量，收到：{tuple(x_f.shape)}')
+
+        l, dev = int(layer_idx), x_2d.device
+        with torch.autocast(device_type=dev.type, enabled=False):
+            st = self._static.get(l)
+
+            def _static_on(xm: torch.Tensor) -> torch.Tensor:
+                if st is None:
+                    return torch.zeros((xm.shape[0], self._d_out), device=dev, dtype=torch.float32)
+                return (xm @ st[0].to(dev, torch.float32).T) @ st[1].to(dev, torch.float32)
+
+            if self.route_layer is None or l < self.route_layer:
+                out = _static_on(x_2d)
+                return out.unsqueeze(0) if orig_dim == 3 else out
+
+            if self.n_slots == 1 and self._k_cont_cur is None:
+                out = _static_on(x_2d)
+                if l in self._start_set:
+                    out = out + (x_2d @ self._a_start[l][0].to(dev, torch.float32).T) @ self._b_start[l][0].to(dev, torch.float32)
+                if l in self._cont_set:
+                    x_norm = torch.sqrt((x_2d * x_2d).sum(dim=-1, keepdim=True) + 1e-12)
+                    s = (x_2d / x_norm) @ self._a_cont[l][0].to(dev, torch.float32).T
+                    out = out + x_norm * ((F.relu(s - 0.18) / 0.82) @ self._b_cont[l][0].to(dev, torch.float32))
+                return out.unsqueeze(0) if orig_dim == 3 else out
+
+            if l == self.route_layer or self._step_cache is None:
+                self._step_cache = self._compute_step_cache(x_2d)
+            elif (self._k_cont_cur is None and self.route_layer < self.anchor_layer
+                  and l == self.anchor_layer and self._step_cache[1] is not None
+                  and self._step_cache[0] < x_2d.shape[0] and self.anchor_layer in self._a_cont):
+                r_s, u_s, _pm, _ase, ci = self._step_cache
+                xa = x_2d[r_s:]
+                xha = xa / torch.sqrt((xa * xa).sum(dim=-1, keepdim=True) + 1e-12)
+                s_c = torch.einsum('td,crd->tcr', xha, self._a_cont[self.anchor_layer].to(dev, torch.float32)).amax(dim=-1) + 0.20 * ci['h_max'].to(dev)
+                pm = torch.sigmoid(20.0 * (s_c.amax(dim=-1, keepdim=True) - self._param('tau_cont', dev)))
+                ac = (24.0 * s_c).softmax(dim=-1)
+                ase = (1.0 - pm) * ci['alpha_start'].to(dev)
+                self._step_cache = (r_s, u_s, pm, ase, {**ci, 'alpha_cont': ac, 'alpha_slot': pm * ac + ase})
+
+            r_start, u_seq, p_mid, alpha_start_eff, cont_info = self._step_cache
+            if u_seq is None or r_start >= x_2d.shape[0]:
+                out = _static_on(x_2d)
+                return out.unsqueeze(0) if orig_dim == 3 else out
+
+            x_ans = x_2d[r_start:]
+            if self.n_slots >= 2 and l in self._sem_a:
+                bt = self._bias_tail.get(l)
+                y_ans = ((x_ans @ bt[0].to(dev, torch.float32).T) @ bt[1].to(dev, torch.float32)
+                         if bt is not None else torch.zeros((x_ans.shape[0], self._d_out), device=dev, dtype=torch.float32))
+                proj_sem = torch.einsum('td,crd->tcr', x_ans, self._sem_a[l].to(dev, torch.float32))
+                per_slot_sem = torch.einsum('tcr,cro->tco', proj_sem, self._sem_b[l].to(dev, torch.float32))
+                y_ans = y_ans + torch.einsum('tc,tco->to', cont_info['alpha_slot'].to(dev), per_slot_sem)
+            else:
+                y_ans = _static_on(x_ans)
+
+            if self.anchor_layer is not None and l >= self.anchor_layer:
+                if self.n_slots == 1:
+                    if l in self._start_set:
+                        y_ans = y_ans + cont_info['g_start'].to(dev) * ((x_ans @ self._a_start[l][0].to(dev, torch.float32).T) @ self._b_start[l][0].to(dev, torch.float32))
+                    if l in self._cont_set:
+                        x_norm = torch.sqrt((x_ans * x_ans).sum(dim=-1, keepdim=True) + 1e-12)
+                        y_ans = y_ans + (0.55 * x_norm) * p_mid.to(dev) * torch.einsum('tr,ro->to', cont_info['gamma_cr'][:, 0, :].to(dev), self._b_cont[l][0].to(dev, torch.float32))
+                else:
+                    if l in self._start_set:
+                        proj_s = torch.einsum('td,crd->tcr', x_ans, self._a_start[l].to(dev, torch.float32))
+                        scaled = proj_s * (1.0 - 0.85 * u_seq.to(dev)) * alpha_start_eff.to(dev).unsqueeze(-1)
+                        y_ans = y_ans + torch.einsum('tcr,cro->to', scaled, self._b_start[l].to(dev, torch.float32))
+                    if l in self._cont_set:
+                        x_norm = torch.sqrt((x_ans * x_ans).sum(dim=-1, keepdim=True) + 1e-12)
+                        if self._k_cont_cur is not None:
+                            y_ans = y_ans + (0.55 * x_norm) * p_mid.to(dev) * torch.einsum('tcr,cro->to', cont_info['gamma_cr'].to(dev), self._b_cont[l].to(dev, torch.float32))
+                        else:
+                            s_c = torch.einsum('td,crd->tcr', x_ans / x_norm, self._a_cont[l].to(dev, torch.float32))
+                            s_rect = F.relu(s_c - 0.18) / 0.82
+                            y_ans = y_ans + x_norm * torch.einsum('tcr,cro->to', s_rect * cont_info['alpha_cont'].to(dev).unsqueeze(-1), self._b_cont[l].to(dev, torch.float32))
+
+            out = y_ans if r_start == 0 else torch.cat([_static_on(x_2d[:r_start]), y_ans], dim=0)
+            return out.unsqueeze(0) if orig_dim == 3 else out
+
+
 def remove_merged_lora(base_model):
-    """卸载 apply_merged_lora 安装的全部钩子并复位底层模型。"""
+    """卸载 apply_merged_lora 安装的全部钩子（含 base_coadapt）并复位底层模型。"""
     base = _unwrap_base(base_model)
+    closed = set()
     for owner in (base_model, base):
         handles = getattr(owner, '_sharded_lora_handles', None)
         if handles:
             for handle in handles:
                 handle.remove()
             handles.clear()
+        coadapt_stack = getattr(owner, '_sharded_coadapt_stack', None)
+        if coadapt_stack is not None:
+            if id(coadapt_stack) not in closed:
+                closed.add(id(coadapt_stack))
+                coadapt_stack.close()
+            delattr(owner, '_sharded_coadapt_stack')
     if hasattr(base_model, 'reset'):
         base_model.reset()
 
 
-def apply_merged_lora(base_model, merged_lora, merged_bias=None):
-    """将合并后的多模块 (A, B) 与单次共享偏置挂接到冻结底座（支持 autograd 与原生 1.0x 尺度）。"""
+def apply_merged_lora(base_model, merged_lora, merged_bias=None, *, base_coadapt=None):
+    """将合并后的多模块 (A, B) 与单次共享偏置挂接到冻结底座（支持 autograd、原生 1.0x 尺度与可选 base_coadapt）。"""
     remove_merged_lora(base_model)
     all_keys = list(dict.fromkeys([*(merged_lora or ()), *(merged_bias if isinstance(merged_bias, dict) else ())]))
     if not all_keys:
@@ -1124,6 +1774,17 @@ def apply_merged_lora(base_model, merged_lora, merged_bias=None):
     base._sharded_lora_handles = handles
     if base_model is not base:
         base_model._sharded_lora_handles = handles
+    if base_coadapt is not None and handles:
+        coadapt_stack = ExitStack()
+        try:
+            coadapt_stack.enter_context(base_coadapt.activate_for_model(base_model, active_mask=(True,)))
+        except Exception:
+            coadapt_stack.close()
+            remove_merged_lora(base_model)
+            raise
+        base._sharded_coadapt_stack = coadapt_stack
+        if base_model is not base:
+            base_model._sharded_coadapt_stack = coadapt_stack
     return handles
 
 
@@ -1143,9 +1804,13 @@ def _dispatch_hook_fn(base_id, mod_key):
         x_f = x_3d.to(dt)
         delta = torch.zeros((*x_f.shape[:2], d_out), device=dev, dtype=dt)
         for b in range(x_f.shape[0]):
-            pair = per_b[0 if bsz == 1 else b]
-            if pair is not None and pair[0].shape[0] > 0:
-                ab, bb = pair[0].to(dev, dt), pair[1].to(dev, dt)
+            item = per_b[0 if bsz == 1 else b]
+            if item is None:
+                continue
+            if isinstance(item[0], DemuxSlotController):
+                delta[b] = item[0].eval_layer(item[1], x_f[b])
+            elif item[0].shape[0] > 0:
+                ab, bb = item[0].to(dev, dt), item[1].to(dev, dt)
                 delta[b] = (x_f[b] @ ab.T) @ bb
         return output + delta.reshape(output.shape).to(output.dtype)
     return _hook
@@ -1178,9 +1843,18 @@ def _release_dispatch_hooks(base, mod_keys):
             _DISPATCH_REGISTRY.pop(base, None)
 
 
+def _parse_down_proj_layer(mod_key: str) -> int | None:
+    parts = str(mod_key).split('.')
+    if len(parts) == 4 and parts[0] == 'layers' and parts[1].isdigit() and parts[2] == 'mlp' and parts[3] == 'down_proj':
+        return int(parts[1])
+    return None
+
+
 @contextmanager
-def apply_request_deltas(base_model, batch_loras, batch_biases=None):
-    """请求级 ContextVar 变秩批量低秩调制：绝不改底座权重、绝不调全局 reset()，Zone 0 绑定 {}。"""
+def apply_request_deltas(base_model, batch_loras, batch_biases=None, *,
+                         batch_slot_counts=None, resp_starts=None,
+                         demux_params=None, base_coadapt=None):
+    """请求级 ContextVar 变秩批量低秩调制：绝不改底座权重、绝不调全局 reset()，Zone 0 绑定 {}，支持 demux_coh 与 base_coadapt。"""
     if not isinstance(batch_loras, (list, tuple)) or not batch_loras:
         raise ValueError('batch_loras 必须为非空列表')
     bsz = len(batch_loras)
@@ -1190,6 +1864,26 @@ def apply_request_deltas(base_model, batch_loras, batch_biases=None):
         biases = list(batch_biases)
     else:
         raise ValueError(f'batch_biases 长度与 batch_loras ({bsz}) 不一致')
+    if batch_slot_counts is None:
+        slot_counts = None
+    elif isinstance(batch_slot_counts, (list, tuple)) and len(batch_slot_counts) == bsz:
+        slot_counts = []
+        for c in batch_slot_counts:
+            if isinstance(c, bool) or int(c) < 0:
+                raise ValueError(f'batch_slot_counts 元素必须为非负整数：{c}')
+            slot_counts.append(int(c))
+    else:
+        raise ValueError(f'batch_slot_counts 长度与 batch_loras ({bsz}) 不一致')
+    if resp_starts is None:
+        r_starts = [None] * bsz
+    elif isinstance(resp_starts, (list, tuple)) and len(resp_starts) == bsz:
+        r_starts = []
+        for r in resp_starts:
+            if r is not None and (isinstance(r, bool) or int(r) < 0):
+                raise ValueError(f'resp_starts 元素必须为 None 或非负整数：{r}')
+            r_starts.append(None if r is None else int(r))
+    else:
+        raise ValueError(f'resp_starts 长度与 batch_loras ({bsz}) 不一致')
 
     base = _unwrap_base(base_model)
     layers = _base_layers(base)
@@ -1202,12 +1896,50 @@ def apply_request_deltas(base_model, batch_loras, batch_biases=None):
             if mk not in all_keys:
                 all_keys.append(mk)
 
+    controllers: dict[int, DemuxSlotController] = {}
+    if slot_counts is not None:
+        for b, (ld, hb, n_s) in enumerate(zip(batch_loras, biases, slot_counts, strict=True)):
+            if n_s < 1:
+                continue
+            row_down_loras, row_down_biases = {}, {}
+            for mk, pair in ld.items():
+                if (l_idx := _parse_down_proj_layer(mk)) is not None and pair[0].shape[0] > 0:
+                    row_down_loras[l_idx] = pair
+                    if torch.is_tensor(hb) and hb.numel() > 0:
+                        d_in, d_out = pair[0].shape[1], pair[1].shape[1]
+                        row_down_biases[l_idx] = (
+                            hb[l_idx, :, :d_in].to(device=pair[0].device, dtype=pair[0].dtype),
+                            hb[l_idx, :, d_in:d_in + d_out].to(device=pair[1].device, dtype=pair[1].dtype),
+                        )
+            if isinstance(hb, dict):
+                for mk, b_pair in hb.items():
+                    if (l_idx := _parse_down_proj_layer(mk)) is not None:
+                        row_down_biases[l_idx] = b_pair
+            if row_down_loras:
+                controllers[b] = DemuxSlotController(
+                    base, row_down_loras, n_s, params=demux_params,
+                    resp_start=r_starts[b], layer_biases=row_down_biases,
+                )
+
     targets_by_key, spec = {}, {}
     for mk in all_keys:
         per_b, target = [], None
         r_max, d_in, d_out, ref_dtype = 0, 0, 0, torch.float32
-        for ld, hb in zip(batch_loras, biases, strict=True):
-            if mk in ld or (isinstance(hb, dict) and mk in hb):
+        dp_layer = _parse_down_proj_layer(mk)
+        for b, (ld, hb) in enumerate(zip(batch_loras, biases, strict=True)):
+            has_row = mk in ld or (isinstance(hb, dict) and mk in hb)
+            if dp_layer is not None and b in controllers and has_row:
+                target = layers[dp_layer].mlp.down_proj
+                ref_pair = ld[mk] if mk in ld else hb[mk]
+                has_bias_row = isinstance(hb, dict) and mk in hb and hb[mk][0].shape[0] > 0
+                if ref_pair[0].shape[0] > 0 or has_bias_row:
+                    per_b.append((controllers[b], dp_layer))
+                    r_max = max(r_max, max(1, int(ref_pair[0].shape[0])))
+                    d_in, d_out, ref_dtype = int(ref_pair[0].shape[1]), int(ref_pair[1].shape[1]), ref_pair[0].dtype
+                else:
+                    per_b.append(None)
+                continue
+            if has_row:
                 a_raw, b_raw = ld[mk] if mk in ld else (None, None)
                 target, a_eff, b_eff = _resolve_target_and_bias(layers, mk, a_raw, b_raw, hb)
             else:
@@ -1222,16 +1954,20 @@ def apply_request_deltas(base_model, batch_loras, batch_biases=None):
             targets_by_key[mk] = target
             spec[mk] = (bsz, per_b, r_max, d_in, d_out, ref_dtype)
 
-    acquired = _acquire_dispatch_hooks(base, targets_by_key) if targets_by_key else []
-    new_map = dict(_REQUEST_DELTA_MAP.get() or {})
-    new_map[id(base)] = spec
-    tok = _REQUEST_DELTA_MAP.set(new_map)
-    try:
-        yield
-    finally:
-        _REQUEST_DELTA_MAP.reset(tok)
+    with ExitStack() as stack:
+        if base_coadapt is not None:
+            active_mask = tuple(bool(ld) for ld in batch_loras)
+            stack.enter_context(base_coadapt.activate_for_model(base, active_mask=active_mask))
+        for b, ctrl in controllers.items():
+            ctrl.observe_forward(stack, batch_row=b)
+        acquired = _acquire_dispatch_hooks(base, targets_by_key) if targets_by_key else []
         if acquired:
-            _release_dispatch_hooks(base, acquired)
+            stack.callback(_release_dispatch_hooks, base, acquired)
+        new_map = dict(_REQUEST_DELTA_MAP.get() or {})
+        new_map[id(base)] = spec
+        tok = _REQUEST_DELTA_MAP.set(new_map)
+        stack.callback(_REQUEST_DELTA_MAP.reset, tok)
+        yield
 
 
 def append_epistemic_lora(merged_lora, epistemic_lora):
@@ -2035,7 +2771,7 @@ class ShardedJevRouter(nn.Module):
 
 
 def effective_scope_weight(unit_meta, query_text=''):
-    """Rolling Parametric Memory Bridge v2.0 匹配作用域权重唯一计算权威：有显式词面匹配取 max(scopes[s])，否则严格读 max_scope_weight（标定与路由共用）。"""
+    """RPMB-Spec 匹配作用域权重唯一计算权威：有显式词面匹配取 max(scopes[s])，否则严格读 max_scope_weight（标定与路由共用）。"""
     q_norm = _norm_space(query_text) if query_text else ''
     if q_norm:
         hit_w = [
@@ -2061,7 +2797,10 @@ def resolve_request_zone(indices, unit_metas, omega_view, tau_w=0.35, query_text
     cautious = [bool(u['uncertain'] or u['condition_type'] in ('必要', '都不是') or w < float(tau_w))
                 for u, w in zip(metas, weights, strict=True)]
     zone = 2 if any(cautious) else 1
-    ep_zone = 2 if zone == 2 and all(d2l_run.is_epistemic_hedged_unit(u, tau_w) for u in metas) else 1
+    ep_zone = (2 if zone == 2 and all(
+        d2l_run.is_epistemic_hedged_unit({**u, 'max_scope_weight': w}, tau_w)
+        for u, w in zip(metas, weights, strict=True)
+    ) else 1)
     return zone, ep_zone, min(weights)
 
 
@@ -2089,7 +2828,10 @@ def _neural_view(q, tok, mask, sp_idx, sp_val, lexical_only, same_lang=True, *, 
     length = q.tok.shape[-2]
     matches = (q.sp_idx[..., :, None] == sp_idx) & (q.sp_idx[..., :, None] >= 0)
     at_query = (matches * sp_val).amax(dim=-1)
-    sparse = (at_query * q.sp_val).sum(dim=-1) / (sp_val.norm() * q.sp_val.norm(dim=-1)).clamp_min(1e-8)
+    q_valid = (q.sp_idx >= 0) & (q.sp_val > 0)
+    q_dup = ((q.sp_idx[..., :, None] == q.sp_idx[..., None, :]) & q_valid[..., None, :]).tril(diagonal=-1).any(dim=-1)
+    q_sp_val = q.sp_val.masked_fill(~q_valid | q_dup, 0)
+    sparse = ((at_query * q_sp_val).sum(dim=-1) / (sp_val.norm() * q_sp_val.norm(dim=-1)).clamp_min(1e-8)).clamp(0, 1)
     uni_cov = (at_query[..., :length] / sp_val.amax().clamp_min(1e-6)).clamp(0, 1)
     if q.sp_idx.shape[-1] >= 5 * length and length >= 2:
         l_hit = (at_query[..., length:2 * length] > 0).float()
@@ -2151,16 +2893,17 @@ class NeuralShardedRouter(nn.Module):
     STANDOUT_FOCAL_RELAX = 0.14
     STANDOUT_FOCAL_FLOOR = 0.42
 
-    def __init__(self, slot_backend, max_select=8, merge_mode='sum', lexical_only=False,
+    def __init__(self, slot_backend, max_select=8, merge_mode=None, lexical_only=False,
                  weights=NEURAL_WEIGHTS, beta=3.5, thresholds=None, beta_focal: float | None = 2.0):
         super().__init__()
         self.slot_backend = slot_backend
         self.max_select = int(max_select)
-        if self.max_select < 1 or merge_mode not in MERGE_MODES:
+        if self.max_select < 1 or (merge_mode is not None and merge_mode not in MERGE_MODES):
             raise ValueError('无效的 max_select 或合并模式')
         if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(float(beta)) or float(beta) <= 0.0:
             raise ValueError('beta 必须为有限正数')
-        self.merge_mode = merge_mode
+        self._explicit_merge_mode = merge_mode
+        self.merge_mode = merge_mode or 'sum'
         self.lexical_only = lexical_only
         self.weights = tuple(weights)
         self.beta = float(beta)
@@ -2644,7 +3387,12 @@ class BridgedModel:
         self.compiled_bank = compiled_bank
         self.router = router
         self.epistemic_basis = epistemic_basis
-        self.merge_mode = getattr(router, 'merge_mode', 'sum') if merge_mode is None else merge_mode
+        self.merge_mode = (
+            getattr(router, '_explicit_merge_mode', None)
+            or (compiled_bank.get('merge_mode') if isinstance(compiled_bank, dict) else getattr(compiled_bank, 'merge_mode', None))
+            or getattr(router, 'merge_mode', None)
+            or 'sum'
+        ) if merge_mode is None else merge_mode
         if self.merge_mode not in MERGE_MODES:
             raise ValueError(f'无效的合并模式：{self.merge_mode}')
         self.manifest = manifest
@@ -2854,8 +3602,11 @@ def load_router_bundle(path, device='cpu', *, backend_dir=None):
 
         directory = obj['backend_dir'] if backend_dir is None else backend_dir
         backend = BgeSlotBackend(directory, device=device, max_tokens=int(obj.get('max_tokens', 96))) if directory else None
-        router = NeuralShardedRouter(backend, beta_focal=obj.get('beta_focal'), **{
-            key: obj[key] for key in ('max_select', 'merge_mode', 'lexical_only', 'weights', 'beta', 'thresholds')
+        explicit_mm = obj['explicit_merge_mode'] if 'explicit_merge_mode' in obj else (
+            None if obj.get('merge_mode') == 'sum' else obj.get('merge_mode')
+        )
+        router = NeuralShardedRouter(backend, beta_focal=obj.get('beta_focal'), merge_mode=explicit_mm, **{
+            key: obj[key] for key in ('max_select', 'lexical_only', 'weights', 'beta', 'thresholds')
         })
         return router.eval(), router.thresholds
     if type(fmt) is not int or fmt not in (1, 2):

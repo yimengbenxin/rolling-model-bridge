@@ -27,7 +27,8 @@ from .ec_gate import ECGate, GateCalibrationConfig, GateLatchState
 from .provider_calibrator import ROLLING_HEADER as _HEADER, load_calibration_artifact
 from .sandbox_suites import (SLICE_NAMES, HistoryTurn, RollingSessionSpec, assert_no_dim2_leakage,
                              build_rolling_suites, load_suite_dir, verify_turn_action)
-from .state_engine import RollingTurnEvent, parse_canonical_action, step_update
+from .state_engine import RollingTurnEvent, build_dual_track_view, parse_canonical_action, step_update
+from .hyper_bridge import attach_d2l_compiler, load_hyper_artifact, prepare_active_slots
 from .value_routes import (PrefixCursorState, RouteSpec, build_provider_shared_basis, compile_unit,
                            compute_byte_ledger, compute_layer_delta, compute_layer_delta_step)
 
@@ -63,7 +64,7 @@ def measure_wash_fidelity(adapter: QwenRollingAdapter, header: FixedHeader, turn
                                dict(zip(('l2_max', 'linf_max'), kv.amax(0).tolist())))
 
 
-BRIDGE_ARMS = ('Bridge-A-W18', 'Bridge-A0', 'Bridge-B', 'Bridge-D')
+BRIDGE_ARMS = ('Bridge-A-W18', 'Bridge-A0', 'Bridge-B', 'Bridge-D', 'Bridge-H')
 ARMS = (*BRIDGE_ARMS, 'Base-SingleTurn', 'Agent-Full', 'Agent-T4-Full', 'Agent-Compact',
         'Agent-RAG', 'Arm-4c')
 SUITES = ('rolling_d1', 'rolling_d2')
@@ -82,6 +83,9 @@ class ArenaRunConfig:
     compact_summary_tokens: int = 256
     provider_cal_sha256: str = ''
     suite_source: str = 'builtin'
+    hyper_artifact_path: str = ''
+    d2l_ckpt_path: str | None = None
+    d2l_repo_dir: str | None = None
 
     def __post_init__(self):
         if (not self.arms or len(set(self.arms)) != len(self.arms) or not set(self.arms) <= set(ARMS)
@@ -92,6 +96,8 @@ class ArenaRunConfig:
             raise ValueError('Arena budgets must be positive')
         if not 0.1 <= self.cuda_memory_fraction <= 0.98:
             raise ValueError('cuda_memory_fraction must be in [0.1, 0.98]')
+        if 'Bridge-H' in self.arms and not Path(self.hyper_artifact_path).is_file():
+            raise ValueError('Bridge-H requires a valid hyper_artifact_path')
 
 
 class ArenaSummaryJSON(TypedDict):
@@ -201,13 +207,24 @@ class _TextCue(Exception):
 
 class RollingArena:
     def __init__(self, config: ArenaRunConfig, adapter: QwenRollingAdapter, *,
-                 bge=None, w18=None, w18_dir=None, d2l_repo_dir=None, provider_cal_path=None):
+                 bge=None, w18=None, w18_dir=None, d2l_repo_dir=None, provider_cal_path=None, d2l_compiler=None):
         if config.max_workers != 1:
             raise ValueError('GPU rolling arena requires deterministic max_workers=1')
         if adapter.config.cuda_memory_fraction != config.cuda_memory_fraction:
             raise ValueError('Arena and adapter CUDA memory fractions differ')
         self.adapter, self.bge, self.w18 = adapter, bge, w18
         self.geometry = adapter.geometry
+        self.hyper_artifact = load_hyper_artifact(config.hyper_artifact_path) if 'Bridge-H' in config.arms else None
+        if self.hyper_artifact is not None:
+            if config.d2l_ckpt_path and d2l_compiler is None:
+                raise ValueError('Bridge-H D2L checkpoint requires a loaded compiler')
+            self.hyper_artifact.validate_geometry(self.geometry, len(adapter.layer_types))
+            if (not self.hyper_artifact.net.hook_module.endswith('down_proj')
+                    or not set(self.hyper_artifact.net.hook_layers) <= set(range(len(adapter.layer_types)))):
+                raise ValueError('Hyper artifact hook topology is unsupported by the frozen arena adapter')
+            self.hyper_artifact.net.to(adapter.device)
+            if d2l_compiler is not None:
+                self.hyper_artifact = attach_d2l_compiler(self.hyper_artifact, d2l_compiler)
         calibration = (load_calibration_artifact(provider_cal_path, self.geometry, adapter.config)
                        if provider_cal_path is not None else None)
         digest = calibration.sha256 if calibration is not None else ''
@@ -215,7 +232,7 @@ class RollingArena:
             raise ValueError('Provider calibration fingerprint differs from the requested run')
         self.sources = dict(model_dir=adapter.config.model_dir,
                             bge_dir=getattr(bge, 'backend_dir', None) if bge is not None else None,
-                            w18_dir=w18_dir, d2l_repo_dir=d2l_repo_dir)
+                            w18_dir=w18_dir, d2l_repo_dir=config.d2l_repo_dir or d2l_repo_dir)
         self.suites = _suites(config.suite_source)
         by_dimension = {SUITES[s.dim - 1]: s.suite_id for s in self.suites.values()}
         selected = tuple(by_dimension.get(name, name) for name in config.suites)
@@ -231,6 +248,11 @@ class RollingArena:
                                                   adapter.config.lex_layers, calibration=calibration)
                       if set(config.arms) & set(BRIDGE_ARMS)
                       else None)
+        if self.hyper_artifact is not None:
+            from slot.d2l_run import extract_tap_hiddens
+            taps = self.hyper_artifact.net.tap_layers
+            self.basis['encode_taps'] = lambda meta: dict(zip(taps, extract_tap_hiddens(
+                adapter.model, adapter.tokenizer, meta['clean_rendered_text'], taps), strict=True))
 
     def _gauge(self):
         suite = self.suites[self.d1_id]
@@ -252,6 +274,22 @@ class RollingArena:
         if state is None or (spec is None and arm != 'Arm-4c'):
             with self.inference_lock:
                 return adapter.generate_turn(_HEADER, turn_input, **kwargs), audit, {}
+        if spec and spec.kind == 'H':
+            with self.inference_lock, torch.no_grad():
+                started = perf_counter()
+                dual_view = build_dual_track_view(state)
+                delta_fn = None
+                if dual_view.slots:
+                    query = turn_input.user_text
+                    h_probe = adapter.probe_text(query, header=_HEADER, pool='last')
+                    read_state = self.hyper_artifact.net.forward_read(h_probe, dual_view, query_text=query)
+                    delta_fn, _ = prepare_active_slots(read_state, self.hyper_artifact, adapter.device)
+                route_ms = (perf_counter() - started) * 1000
+                output = adapter.generate_turn(_HEADER, turn_input, layer_delta_fn=delta_fn,
+                                               hook_layers=self.hyper_artifact.net.hook_layers if delta_fn else None,
+                                               needs_wash=bool(delta_fn), **kwargs)
+            return replace(output, ttft_ms=output.ttft_ms + route_ms,
+                           gate_fired_tokens=len(output.token_ids) if delta_fn else 0), audit, {}
 
         bank = state.gate_bank
         units = ({value.unit_id: value for value in state.compiled_by_route[spec.kind].values()} if spec else {})
@@ -263,7 +301,6 @@ class RollingArena:
         diagnosis = dict(locks=[])
         whitespace = True
         advances = cursor_steps = 0
-
         token_count = 0
 
         def on_token(hidden, ids, h_user, *, h_user_seq=None):
@@ -337,9 +374,9 @@ class RollingArena:
         adapter = copy(self.adapter)
         adapter.reset_session()
         kind = arm.removeprefix('Bridge-')
-        spec = RouteSpec(kind) if arm in BRIDGE_ARMS else None
-        uses_gate = bool(spec or arm == 'Arm-4c')
-        uses_state = uses_gate or arm == 'Agent-T4-Full'
+        spec = RouteSpec(kind, hyper_artifact=self.hyper_artifact) if arm in BRIDGE_ARMS else None
+        uses_gate = bool(spec and kind != 'H' or arm == 'Arm-4c')
+        uses_state = bool(spec or uses_gate or arm == 'Agent-T4-Full')
         state, threshold, summary = None, None, ''
         history, rag_vectors = [], []
         key_vectors = {}
@@ -465,7 +502,11 @@ class RollingArena:
 
     def run(self, out_dir: Path, *, resume: bool = False) -> ArenaSummaryJSON:
         out_dir.mkdir(parents=True, exist_ok=True)
-        stamp = json.loads(json.dumps(dict(asdict(self.config), sources=self.sources, header_sha256=_HEADER.sha256())))
+        options = asdict(self.config)
+        del options['d2l_repo_dir']
+        if 'Bridge-H' not in self.config.arms:
+            del options['d2l_ckpt_path']
+        stamp = json.loads(json.dumps(dict(options, sources=self.sources, header_sha256=_HEADER.sha256())))
         paths = {arm: out_dir / arm / 'predictions.jsonl' for arm in self.config.arms}
         gauge_path = out_dir / 'gauge_predictions.json'
         if not resume and (gauge_path.exists() or any(path.exists() for path in paths.values())):
@@ -773,7 +814,8 @@ def compare_arena(base_dir: Path, new_dir: Path, out_path: Path, *,
 
 def grade_arena(out_dir: Path, votes: int = BLIND_VOTES) -> dict:
     from v5 import eco_api
-    from v5.eco_api import dispatch, grade_strict, strict_request
+    from v5.eco_api import grade_strict, strict_request
+    from v5.eco_api import dispatch
     from slot.native_gauge import calibration_controls, judge_client, strict_majority
 
     if votes != BLIND_VOTES:
@@ -1047,11 +1089,13 @@ def main():
         command.add_argument('--cuda-memory-fraction', type=float, default=0.95)
     run.add_argument('--bge-dir')
     run.add_argument('--w18-dir')
+    run.add_argument('--d2l-ckpt-path')
     run.add_argument('--d2l-repo-dir')
     run.add_argument('--arms', nargs='+', default=ARMS)
     run.add_argument('--suites', nargs='+')
     run.add_argument('--suite-dir', type=Path)
     run.add_argument('--provider-cal-path', type=Path)
+    run.add_argument('--hyper-artifact-path', default='')
     run.add_argument('--max-workers', type=int, default=1)
     run.add_argument('--resume', action='store_true')
     try:
@@ -1090,24 +1134,30 @@ def main():
     suite_source = ('builtin' if resolved is None else
                     resolved.relative_to(root).as_posix() if resolved.is_relative_to(root) else str(resolved))
     config = ArenaRunConfig(tuple(args.arms), tuple(args.suites or SUITES), max_workers=args.max_workers,
-                            cuda_memory_fraction=args.cuda_memory_fraction, suite_source=suite_source)
+                            cuda_memory_fraction=args.cuda_memory_fraction, suite_source=suite_source,
+                            hyper_artifact_path=args.hyper_artifact_path, d2l_ckpt_path=args.d2l_ckpt_path,
+                            d2l_repo_dir=args.d2l_repo_dir)
     if 'Bridge-A-W18' in config.arms and not args.w18_dir:
         parser.error('Bridge-A-W18 requires --w18-dir')
     if 'Agent-RAG' in config.arms and not args.bge_dir:
         parser.error('Agent-RAG requires --bge-dir')
+    if args.w18_dir and os.environ.get('HF_HUB_OFFLINE') == '1' and not args.d2l_repo_dir:
+        parser.error('Offline W-v18 requires --d2l-repo-dir')
+    d2l_path = config.d2l_ckpt_path if 'Bridge-H' in config.arms else None
+    if (d2l_path or args.w18_dir) and torch.cuda.is_available():
+        torch.cuda.set_per_process_memory_fraction(config.cuda_memory_fraction)
+    d2l_compiler = w18 = None
+    if d2l_path:
+        d2l_compiler = load_d2l_compiler(d2l_path, adapter_config.model_dir,
+                                        d2l_repo_dir=config.d2l_repo_dir, expected_base_sha256='')
     if args.w18_dir:
-        if os.environ.get('HF_HUB_OFFLINE') == '1' and not args.d2l_repo_dir:
-            parser.error('Offline W-v18 requires --d2l-repo-dir')
-        if torch.cuda.is_available():
-            torch.cuda.set_per_process_memory_fraction(config.cuda_memory_fraction)
         w18 = load_d2l_compiler(args.w18_dir, args.model_dir, d2l_repo_dir=args.d2l_repo_dir)
-        adapter = QwenRollingAdapter(w18.base_model, w18.tokenizer, adapter_config)
-    else:
-        w18 = None
-        adapter = QwenRollingAdapter.from_pretrained(adapter_config)
+    compiler = d2l_compiler or w18
+    adapter = (QwenRollingAdapter(compiler.base_model, compiler.tokenizer, adapter_config)
+               if compiler is not None else QwenRollingAdapter.from_pretrained(adapter_config))
     bge = BgeSlotBackend(args.bge_dir, device=adapter.device) if 'Agent-RAG' in config.arms else None
     RollingArena(config, adapter, bge=bge, w18=w18, w18_dir=args.w18_dir,
-                 d2l_repo_dir=args.d2l_repo_dir, provider_cal_path=args.provider_cal_path).run(
+                 d2l_repo_dir=args.d2l_repo_dir, provider_cal_path=args.provider_cal_path, d2l_compiler=d2l_compiler).run(
                      args.out_dir, resume=args.resume)
 
 

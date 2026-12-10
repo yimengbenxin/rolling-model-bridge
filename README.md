@@ -1,39 +1,41 @@
 # Rolling Parametric Memory Bridge (Model Bridge) / 滚动参数记忆桥（模型桥）
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24688731.svg)](https://doi.org/10.5281/zenodo.24688731)
-[![Version DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24871789.svg)](https://doi.org/10.5281/zenodo.24871789)
+[![Version DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24957439.svg)](https://doi.org/10.5281/zenodo.24957439)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
 
-**Title / 论文与项目名称:** *Rolling Parametric Memory Bridge (Model Bridge): Non-Commutative Conformal Weight Modulation for Million-Token Enterprise Structured Knowledge Bases on Frozen Backbones* / 《滚动参数记忆桥（模型桥）：面向百万词元企业结构化断言知识库的非交换保形门控与零重训权重调制》（Version 2.1 · Enterprise Knowledge-Base Edition）  
+**Title / 论文与项目名称:** *Rolling Parametric Memory Bridge (Model Bridge): A Unified Dual-Module Zero-Retraining Parametric Architecture for Enterprise Structured Knowledge Bases and Long-Horizon Conversational Context Streams* / 《滚动参数记忆桥（模型桥）：面向企业结构化断言知识库与长程会话上下文流的双模块零重训参数化架构》（Version 3.0 · Unified Dual-Module Edition）  
 **Author / 作者:** Yichun Wen (文乙纯, Independent Researcher)  
 **Contact / 学术联系邮箱:** [a386662619@gmail.com](mailto:a386662619@gmail.com)  
 **Preprint Concept DOI (Always Resolves to Latest):** [https://doi.org/10.5281/zenodo.24688731](https://doi.org/10.5281/zenodo.24688731)  
-**Version 2.1 DOI (Enterprise Knowledge-Base Edition):** [https://doi.org/10.5281/zenodo.24871789](https://doi.org/10.5281/zenodo.24871789)  
+**Version 3.0 DOI (Unified Dual-Module Edition):** [https://doi.org/10.5281/zenodo.24957439](https://doi.org/10.5281/zenodo.24957439)  
 **Repository:** `https://github.com/yimengbenxin/rolling-model-bridge`
 
 ---
 
-## Why "Model Bridge"? / 为什么叫「模型桥（模型桥）」？
+## Four Infrastructure & Commercial Value Pillars / 四大基础设施与商业价值
 
-- **中文命名本源：** 「**模型桥（Model Bridge）**」是架设在**人类自然语言**与**模型参数权重**之间的一座桥梁。在传统上下文窗口与检索增强范式中，人类总结的企业制度与业务经验只能作为临时文本词元停留在提示词窗口里，无法直接改变冻结底座的权重计算；而通过「模型桥」这一独立外挂于完全冻结底座之上的参数化知识器官，各**使用企业**无需任何梯度训练，即可在业务提问到达之前，将自然语言及其背后的因果根因分析、显隐作用域权重与双时态规范修订链闭式编译写入低秩前向调制空间——底座权重一字不改，在线规范提示词占用恒为 `0`。
-- **Origin of the Name (English):** **Model Bridge** is a structural bridge erected directly between **human natural language** and the **parametric weight space** of a large language model. Rather than leaving institutional manuals as transient prompt-window tokens or mutating shared weights via per-tenant gradient fine-tuning, Model Bridge mounts onto an unmodified **Model Provider** frozen backbone so each **Deploying Enterprise** compiles causal organizational assertions closed-form into reversible low-rank forward weight modulations prior to any user query (`0` online rulebook context tokens).
+1. **`1,083×–4,329×` GPU VRAM Residency Density:** Compresses `1M`-token ($2^{20}$) enterprise rulebooks from `64.07–256.00 GiB` KV caches (`0` static residency on a single 96 GB GPU alongside `51.6 GiB` `27B` weights) into **`10.5–63.5 MB`** (Module I) and streaming session states into **active GPU slot tensors scaling linearly with mounted slot tokens** (`1.1–6.4 MB` compressed; `6.10 MiB` [`6,396,160 B`] compressed / `13.28 MiB` [`13,925,888 B`] unpacked FP32 slot tensor footprint on the 6-slot `353`-token probe, or `~20–26 MiB` unpacked for 6 full `160`-token `27B` pointer slots; `15–96 MB` pure `int8` factored banks at macro-chunk granularity or `~614 MiB` at fine `160`-token chunks; host CPU RAM pointer pools + `0 B` VRAM SQLite, Module II), raising single-96GB-GPU tenancy to **`500+` shared-header enterprise rulebooks** and host-RAM-backed concurrent active agent working sets.
+2. **$O(T^2) \to O(T)$ Prefill Compute & Billing Reduction (`-27.1%` to `-98.2%`):** Achieves `184×–1,298×` (Module I) and `69×–615×` (Module II long-context suites; `10.9×` on short-horizon `Otome`) query token compression, `-27.1%` cumulative input tokens (`1,367,341` vs. `1,876,306`, up to `-63.8%` per suite) across four 5-turn `DeepSeek-Harness × Qwen3.8-27B` HTML suites, and `0` vs. `12` lossy compactions (`-59.4%` tokens: `2,457,201` vs. `6,058,671`; `-49.0%` interactive GPU time [`5,850.4s -> 2,981.0s`], `-0.74%` total end-to-end wall-clock) on `272k × 12`, reaching sustained breakeven at turn $T^*=4$ (`-79.9%` at $T=100$ under default $w_0=0, \rho_{\text{ing}}=0.20, \eta_{\text{hit}}=0.10$; net savings from $T \ge 2$ reaching `-83.2%` at $T=100$ when $\rho_{\text{ing}}=0$) to power a high-margin **"Compile-Once, Zero-KV Parametric Cache Hit"** API tier.
+3. **Eliminating Historical KV Memory-Bandwidth Traffic During Autoregressive Decoding:** Eliminates `16.67–64.07 GiB/token` (`Qwen3.8-27B` 16L GQA) to `66.41–256.00 GiB/token` (64L GQA) historical KV off-chip GPU memory reads on every decoded token (which otherwise throttle `1M` single-stream Roofline speed by `2.24×–6.0×` and multi-tenant batch-$16$ throughput by `>20×` across `1.60–3.35 TB/s` GDDR7/HBM3 memory bandwidth) and bounds per-token bridge parameter reads independently of total archived session history once bounded active slots/pointer lengths are selected after routing, delivering **`106.0 ms`** Module I short-prompt `Qwen3.8-27B` TTFT (`113.3 ms` mean / `74.2 ms` median on Module II `bridge-probe`) and **`18.0 tok/s`** historical-KV-free PyTorch Eager decode speed under bounded mounted-slot load (`13.28 MiB` unpacked FP32 active GPU slot tensors on the 6-slot `353`-token probe).
+4. **Zero-Gradient $O(|V_\kappa|+|E_\kappa^{\text{dir}}|)$ Intra-Key Direct-Edge Revocation, `100.0%` Single- & Multi-Slot Zero-KV Recall, & Scaling to Ultra-Large `MoE`:** On the 6-world `84`-item bilingual synthetic twin `dev` suite (`36` venue-conditioned numeric/year detail items, `6` 3-slot compound proper-noun triplet enumerations, `6` general-knowledge preservation items, `36` negative abstentions), demonstrates **`100.0%` (`36/36`)** single-slot recall on `Qwen3-4B` under oracle slot-mounted write testing (`+36.1 pp` over official `Doc-to-LoRA` `23/36 = 63.9%` under normalized value-containment), **`100.0%` (`16/16`)** counterfactual flips and **`93.8%` (`15/16`)** free-generation exact match on `Qwen3.8-27B` (`0.0%` cross-entity bleed across 40 swaps), deterministic parity across `5/5` (`4/4` external) `Qwen3-4B` benchmark evaluations (`1,417` pinned queries: 4 external public slices [`1,411`] + constructed `Otome` [`6`]; 3 outperforming, 2 tying Native Context) and one-sided 95% Native sample-score retention ($\ge 0.95\,S_{\text{Native}}$ and $\ge S_{\text{Native}} - 5\text{ pp}$) on the primary hybrid blind/deterministic column across **`4/5` evaluations (`660` queries, `3/4` external [`654`]; `MemoryAgentBench-CR` includes `3/400` [`0.75%`] max-token truncations scored as `0.0`, with `3/5` [`260`] on the zero-truncation subset)** + `27B` `Otome` (`2.0×`) & `PersonaMem-v2` (`1.4×`), and closes the multi-slot zero-KV compound proper-noun enumeration loop on a 4-arm controlled ablation: while static 3-slot summation collapses unseen bilingual compound proper-noun enumeration (`0/6` across naive `sum`, unit-norm-equalized `uass`, and coherence-gated `uass_coh`; `0/6` preservation under naive `sum`), our **bounded Tikhonov diagonal inverse-RMS filter + salience-gated ($\ge 0.50$) lexical rank purification** united with the **joint combination of an upper-half (`layers 18–35`) LoRA-gauge-invariant 3-state per-token cross-slot competition & commitment-suppression controller (`DemuxSlotController`, `240–320 B` slot-automaton state `+ 10 KiB` cached last-token direction per request) and a single provider-shared `3,940,352`-parameter (`15.03 MiB` FP32 / `7.52 MiB` BF16) rank-16 mid-upper adapter (`ProviderBaseCoAdapter`, `layers 18–30`, zero enterprise runtime retraining)** lifts zero-KV 3-slot unseen compound proper-noun enumeration (`split="dev"`, $n=6$ triplets) from `0/6` across the three un-adapted static arms to **`100.0%` (`6/6`)** while sustaining **`97.2%` (`35/36`: `+36.1 pp` over same-run official `Doc-to-LoRA` complete value-containment `22/36 = 61.1%`, `+30.6 pp` over same-run raw value-containment `24/36`, `+33.3 pp` over standard-run `23/36 = 63.9%`, and `35/36` vs. `14/36 = 38.9%` bare exact)** single-slot detail recall and `5/6` bare exact / `6/6` value-containment general-knowledge preservation, establishing an algorithmic foundation for temporal + spatial micro-expert demultiplexing in `600B+ / multi-T` sparse `MoE` architectures.
 
 ---
 
-## Scope of This Repository (Pure Enterprise Structured Knowledge-Base Edition)
+## Unified Dual-Module Architecture / 双模块统一架构概览
 
-This repository contains **exclusively the Enterprise Structured-Assertion Knowledge Base modules** of Rolling Parametric Memory Bridge (Version 2.1). Streaming replacement of open-ended conversational chitchat history and verbatim dialogue log archival are decoupled into a separate research track and are intentionally excluded from this release.
+**Model Bridge** is a deployment-time forward weight modulation organ mounted onto 100% unmodified off-the-shelf frozen backbones (`Qwen3-4B-Instruct-2507` and the 64-layer 3:1 hybrid Gated-DeltaNet/GQA `Qwen3.8-27B`). Over a shared canonically cycle-checked bitemporal conflict DAG ($\Omega$) and monotonic pre-prompt gateway (`HTTP 409` enforcing $t_{\text{publish}} < t_{\text{arr}}$), Version 3.0 unifies both core modules together with a modified `DeepSeek-Harness` agent plugin and a 100% offline real-time Parametric Attribution Monitor:
 
-### Core Architectural Highlights
-
-1. **Zero-Retraining Frozen Backbones & Megabyte-Scale Enterprise Payloads:** A centralized **Model Provider** runs a one-time ~52-second synthetic bilingual calibration to produce one read-only shared orthogonal basis (`62.31 MB` / `59.42 MiB` on `Qwen3-4B-Instruct-2507`; `196.49 MB` / `187.39 MiB` on the 64-layer 3:1 hybrid Gated-DeltaNet/GQA `Qwen3.8-27B`), while each **Deploying Enterprise** compiles active rules closed-form in milliseconds into `311–550 B/rule` value payloads (`10.5–63.5 MB` including pre-warmed gate keys for `3,000–10,000` rules / `1M` equivalent source tokens).
-2. **Two-Stage Causal Conditionality & Canonically Cycle-Checked Bitemporal DAG ($\Omega$):** Prior to user queries ($t_{\text{publish}}(S) < t_{\text{arr}}(x_q)$, enforced via `HTTP 409`), candidate norms undergo Stage-1 root-cause conditionality logging (`iff`, `sufficient`, `necessary`, `contextual`) and Stage-2 explicit/implicit positive scope weighting, retaining unparsed or low-evidence blocks as low-weight `unknowable` candidates and resolving revisions via $\Omega$ with $O(|V_\kappa|+|E_\kappa|)$ key-local revocation.
-3. **Register-Orthogonalized Multi-Scale Gate & Per-Slot Radial Reference Floors ($\gamma_u$):** Strips cross-lingual register shift via translation-difference projector $P_\perp$ followed by contrastive entry $W_{\text{in}}$, pairing multi-scale user windows with workspace-conditioned per-slot reference floors that guarantee **exact $\Delta\gamma_u = 0.0$ threshold invariance** (`0/500` false triggers on a 500-slot background probe).
-4. **Non-Commutative Causal Edge-Role Subspaces & Boundary-Verified KMP Cursor:** Partitions an unembedding eigenband into four pairwise-orthogonal subspaces $\{Q_e\}_{e \in \{\text{IF},\text{ONLY\_IF},\text{PROHIBIT},\text{SEQUENCE}\}}$ with radially clipped coefficients and a boundary-verified Knuth-Morris-Pratt (KMP) subword cursor.
-5. **Verified Empirical Results & Transparent Capability Boundaries:**
-   - **Stage-1 Pretrained-Hypernetwork Milestones (`Qwen3-4B` Static Dual-Domain Norm Libraries):** Locked Config $\alpha$ reaches **93.4%** (`71/76`, Domain A dual-enterprise concurrency, exceeding `84.2%` Raw Document Context) and locked Config $\beta_1$ reaches **97.4%** (`74/76`, held-out Domain B concurrency, `0.0` cross-zone logit deviation at $B=3$), while transparently reporting `67.2%–68.8%` and `73.4%` on fine-grained 64-query single-enterprise sets.
-   - **Stage-2 Closed-Form Shared-Basis 112-Query Normative Suites (`96` Scored Queries + `16` Benign Checks):** Achieves **100.0%** (`16/16`) unknown-parameter abstention across all suites, **79.2% lenient / 77.1% strict** on `Qwen3-4B` Dev (exceeding `72.9%` Structured Context and `76.0%` Rule Replay), **68.8% lenient / 67.7% strict** on unseen 4-industry blind transfer, and `62.5% / 60.4%` (Dev) and `67.7% / 58.3%` (Blind) on `Qwen3.8-27B` (`6.3–8.3` pp lenient and `7.3–16.7` pp strict below Structured Context, while same-gate selected-text diagnostics reach **93.8% / 76.0%** lenient) at **22.5×–23.4×** Dev prompt-token compression and **21.8 ms (`4B`) / 106.0 ms (`27B`)** mean TTFT.
-   - **Public `MemoryAgentBench` (`Conflict Resolution`):** Under calibrated 3-vote blind judging, `Qwen3.8-27B` (`SH/MH 6k` subset, `n=200`) Pure Model Bridge scores **13.5% (`27/200`) vs. 11.0% (`22/200`)** same-ledger Distilled Context at **184× / 774×** fewer query tokens (`Qwen3-4B` `SH/MH 6k+32k`, `n=400`: `9.2%` vs. `10.5%` at **615× / 1,298×** compression), while transparently documenting deterministic substring scores and upstream chunkwise entity-canonicalization gaps relative to raw `Native Context` (`17.8% / 19.0%`).
+1. **Module I (`KB_OMEGA` — Persistent Enterprise Structured-Assertion Knowledge Bases):**
+   - One-time ~52-second **Model Provider** synthetic bilingual calibration (`62.31 MB` on `4B`; `196.49 MB` on `27B`); zero **Deploying Enterprise** gradient steps.
+   - Two-stage causal root-cause conditionality (`iff`, `sufficient`, `necessary`, `contextual`) + positive explicit/implicit scope weights + epistemic bitemporal DAG $\Omega$ with $O(|V_\kappa|+|E_\kappa^{\text{dir}}|)$ intra-key direct-edge DAG subprocess specification (without transitive-closure materialization; full session replay in the Python reference engine).
+   - Pairwise-orthogonal causal edge-role subspaces $Q_e$ + boundary-verified KMP subword cursor (`311–550 B/rule` value payload; `10.5–63.5 MB` per `1M`-token-equivalent rulebook) + per-slot radial reference floors $\gamma_u$ ($\Delta\gamma_u = 0.000000$ across $+500$ background slots under a fixed frozen provider calibration snapshot).
+2. **Module II (`CTX_STREAM + RawSessionNotebook` — Long-Horizon Conversational Context Streams & Lossless Verification):**
+   - Provider-trained single-forward `HyperBridgeNet` (`Qwen3-4B` & `Qwen3.8-27B`) compiling completed dialogue chunks into Thin-QR spectrally capped ($\sigma_{\max} \le \gamma$ on factored cores; `1.05 s_max` relative merge cap on `4B` `D2L`) symmetric `int8` low-rank operators, optionally paired with two-stage `KB_OMEGA` atomic micro-slots via `DualTrackBankView` dual-granularity demultiplexing (`ingest_track='dual'`).
+   - $\Omega$-aware multi-head `Sparsemax` + pairwise `1.5-Entmax` temporal override router paired with a clean-header 5-class endogenous action pointer (`DIRECT / COUNT / SEARCH / WINDOW / CLARIFY`) invoking a zero-VRAM SQLite FTS5 `RawSessionNotebook` (`0 B` GPU VRAM) on demand.
+3. **Endogenous Parametric Observability & Real-Time Offline Workbench (`monitor_ui.py` + `live_monitor.py`):**
+   - **Input Parametric Activation Mass:** Router Activation Confidence ($1 - P'_0 = \sum_i m_i$), Slot Wake Ratio ($|A_{\text{act}}| / N_{\text{slots}}$), and Equivalent History Token Takeover.
+   - **Zero-Decode-Slowdown Module-Specific Parallel Teacher-Forcing Counterfactual Output Attribution:** Cacheless teacher-forced attribution upon completion (1 slot-OFF forward call reusing recorded streaming ON `step_bridge_stats` in Module I; 2 sequential slot-OFF then slot-ON calls when Module II mounts hypernetwork slots, each parallel across all $L_y$ output positions; joint bridge + `base_coadapt` OFF/ON intervention on `4B`) emitting `Bridge Flip %`, `Content Flip %`, cumulative positive log-probability gain (`Parametric Shift Bits`), 3-tier per-token highlighting (`Flip / Boost / Base`), stage latency profile, GPU VRAM telemetry, and $O(T)$ vs. $O(T^2)$ cumulative billing comparison.
 
 ---
 
@@ -41,69 +43,60 @@ This repository contains **exclusively the Enterprise Structured-Assertion Knowl
 
 ```text
 rolling-model-bridge/
-├── rolling/                     # Core Enterprise Knowledge-Base Model Bridge engine
-│   ├── provider_calibrator.py   # Model Provider synthetic basis & P_perp / W_in calibration
-│   ├── state_engine.py          # Two-stage causal-epistemic ledger & bitemporal DAG (Omega)
-│   ├── ec_gate.py               # Multi-scale window matching & per-slot radial reference gate
-│   ├── value_routes.py          # Orthogonal causal role subspaces Q_e & KMP subword cursor
-│   ├── base_adapter.py          # Forward weight modulation & hybrid header snapshot reuse
-│   ├── session_runner.py        # Deterministic greedy inference runner
+├── rolling/                     # Core Dual-Module Model Bridge Engine
+│   ├── provider_calibrator.py   # Module I: Model Provider synthetic basis & P_perp / W_in calibration
+│   ├── ec_gate.py               # Module I: Multi-scale window gate & per-slot radial floors gamma_u
+│   ├── value_routes.py          # Module I: Orthogonal causal role subspaces Q_e & KMP cursor
+│   ├── hyper_bridge.py          # Module II: HyperBridgeNet, Thin-QR spectral cap & Sparsemax/Entmax router
+│   ├── hyper_train.py           # Module II: Provider HyperBridgeNet SVD-dictionary distillation trainer
+│   ├── context_stream.py        # Module II: Incremental chunking & micro-window pool
+│   ├── state_engine.py          # Shared bitemporal conflict DAG (Omega) & epistemic ledger
+│   ├── base_adapter.py          # Frozen backbone forward modulation & hybrid header snapshot reuse
+│   ├── session_runner.py        # Deterministic inference runner
 │   ├── sandbox_suites.py        # Multi-industry 112-item enterprise normative suites
-│   ├── agent_arena.py           # Multi-arm normative evaluation & blind-grading harness
-│   └── test_rolling.py          # 65 self-contained CPU unit & contract tests
-├── dsh_bridge/                  # Pre-prompt HTTP gateway & MemoryAgentBench-CR harness
-│   ├── colab_server.py          # Pre-prompt HTTP 409 monotonic gateway (/v1/bridge/ingest & /probe)
-│   ├── nl_structurer.py         # Two-stage root-cause & weighted-scope LLM structurer
-│   ├── public_datasets.py       # Loader for MemoryAgentBench (Conflict Resolution)
-│   ├── public_mem_bench.py      # 5-arm MemoryAgentBench-CR evaluation & gate verifier
-│   ├── blind_judge.py           # Calibrated 3-vote identity-blind LLM judge
-│   ├── tool_codec.py            # Structured tool-frame non-interference state parser
-│   └── test_kb_bridge.py        # Self-contained HTTP 409 & MAB-CR contract tests
-├── slot/                        # Bitemporal assertion graph, slot compiler & gauge utilities
+│   ├── agent_arena.py           # Multi-arm normative evaluation harness
+│   └── test_rolling.py          # Self-contained CPU unit & algebraic contract tests
+├── dsh_bridge/                  # Agent Gateway, Lossless SQLite Notebook & Offline Live Monitor
+│   ├── colab_server.py          # HTTP 409 monotonic gateway, dual-track router & paired parallel token attribution
+│   ├── dsh_plugin/index.mjs     # Modified DeepSeek-Harness rolling bridge lifecycle plugin
+│   ├── monitor_ui.py            # 100% offline single-file HTML/SVG Live Attribution Monitor renderer
+│   ├── live_monitor.py          # Local loopback monitor workbench & 1-click A/B pure-base comparator
+│   ├── raw_notebook.py          # Zero-VRAM SQLite FTS5 lossless archive & unit-exact temporal count engine
+│   ├── nl_structurer.py         # Two-stage root-cause & weighted-scope parser
+│   ├── benchmark_runner.py      # End-to-end multi-turn DeepSeek-Harness engineering runner
+│   ├── tasks.py                 # 5-turn single-file HTML/SVG/3D engineering benchmark specs
+│   ├── longmem_272k_bench.py    # 272k x 12 compaction stress & value-flip control benchmark
+│   ├── public_datasets.py       # Loaders for Otome, LongMemEval-s, LoCoMo, MAB-CR & PersonaMem-v2
+│   ├── public_mem_bench.py      # Multi-arm public conversational memory benchmark & parity gate
+│   ├── blind_judge.py           # Golden-anchor-calibrated 3-vote identity-blind LLM judge
+│   └── test_*.py                # Self-contained CPU contract test suites (200+ unit tests across 5 modules)
+├── slot/                        # Bitemporal assertion graph, DemuxSlotController & D2L co-adaptation
+│   ├── data.py                  # Bitemporal TopologicalSorter conflict ledger & scope parser
+│   ├── units.py                 # Upper-half 3-state DemuxSlotController & Gram-orthogonal slot combiners
+│   ├── d2l_run.py               # Tikhonov inv-RMS filter, ProviderBaseCoAdapter & D2L compiler
+│   ├── d2l_bridge.py            # Stage-1 D2L evaluation harness
+│   ├── d2l_train.py             # Procedural bilingual world curriculum & salience-gated rank trainer
+│   └── native_gauge.py          # Blind judge calibration anchors & strict majority ballot aggregation
+├── scripts/                     # End-to-end 4B & 27B HyperBridgeNet training and canary scripts
+│   ├── train_d2l_head_fidelity.py
+│   ├── run_stage1_4b_canary.py
+│   └── run_stage2_27b_hypernet_eval.py
 ├── v5/eco_api.py                # Standard env-var OpenAI-compatible judge API client
-├── pubbench_assets/             # Pinned subset manifest for MemoryAgentBench-CR
-├── fetch_public_benchmarks.py   # Fetcher for pinned HuggingFace MemoryAgentBench-CR dataset
-└── entry_colab_pubbench.sh      # End-to-end 5-arm MemoryAgentBench-CR evaluation launcher
+└── pubbench_assets/             # Pinned benchmark subset manifests
 ```
 
 ---
 
 ## Quick Start & Self-Contained Verification
 
-### 1. Environment Setup
-
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
+# 1) Run all 200+ self-contained CPU unit tests + 9 HyperBridgeNet trainer self-tests
+PYTHONPATH=. python3 -m unittest rolling.test_rolling dsh_bridge.test_raw_notebook \
+  dsh_bridge.test_public_mem_bench dsh_bridge.test_longmem_272k dsh_bridge.test_dsh_bridge
+PYTHONPATH=. python3 -m rolling.hyper_train --mode self-test
 
-### 2. Run Self-Contained CPU Unit & Contract Tests (68 Tests)
-
-```bash
-PYTHONPATH=. python3 -m unittest rolling.test_rolling dsh_bridge.test_kb_bridge
-```
-
-### 3. Model Provider Calibration & Enterprise Knowledge-Base Evaluation (GPU)
-
-```bash
-# 1) One-time synthetic Model Provider calibration (~52s on single GPU)
-PYTHONPATH=. python3 -m rolling.provider_calibrator \
-  --model-dir /path/to/Qwen3-4B-Instruct-2507 \
-  --out-dir ./ckpt/provider_cal_4b_v10
-
-# 2) Run 5-arm MemoryAgentBench (Conflict Resolution) evaluation
-PUB_MODEL=4b bash entry_colab_pubbench.sh
-```
-
----
-
-## 中文架构概览
-
-**滚动参数记忆桥（模型桥，Version 2.1 企业结构化知识库正式版）** 直接挂载于完全冻结的 `Qwen3-4B-Instruct-2507` 与 64 层 3:1 混合架构 `Qwen3.8-27B` 之上。中心化的**模型提供商**仅用约 52 秒离线合成标定一套只读共享正交基底（`62.31 MB` / `196.49 MB`），各**使用企业**无需任何反向传播训练，即可在提问前（`HTTP 409` 单调时钟守护）经两阶段因果认识论解析与双时态冲突有向无环图（$\Omega$）将企业制度规范毫秒级闭式编译为 `311–550 B/条` 的参数载荷（`1M` 词元等效规范库仅占 `10.5–63.5 MB`），在线企业规范提示词占用恒为 `0`。本仓库仅包含企业结构化断言知识库模块；快速运行全部 68 项本地 CPU 契约单测命令如下：
-
-```bash
-PYTHONPATH=. python3 -m unittest rolling.test_rolling dsh_bridge.test_kb_bridge
+# 2) Launch the 100% offline Live Parametric Hit-Rate & Token Attribution Monitor
+PYTHONPATH=. python3 -m dsh_bridge.live_monitor --server-url http://127.0.0.1:18080 --port 18888
 ```
 
 ---
@@ -111,15 +104,15 @@ PYTHONPATH=. python3 -m unittest rolling.test_rolling dsh_bridge.test_kb_bridge
 ## Citation / 引用格式
 
 ```bibtex
-@misc{wen2026rpmb_kb_v21,
-  title        = {Rolling Parametric Memory Bridge (Model Bridge): Non-Commutative Conformal Weight Modulation for Million-Token Enterprise Structured Knowledge Bases on Frozen Backbones},
+@misc{wen2026rpmb_v3,
+  title        = {Rolling Parametric Memory Bridge (Model Bridge): A Unified Dual-Module Zero-Retraining Parametric Architecture for Enterprise Structured Knowledge Bases and Long-Horizon Conversational Context Streams},
   author       = {Wen, Yichun},
   year         = {2026},
   month        = dec,
   publisher    = {Zenodo},
-  version      = {Version 2.1},
-  doi          = {10.5281/zenodo.24871789},
-  url          = {https://doi.org/10.5281/zenodo.24871789},
-  note         = {Enterprise Knowledge-Base Edition; All-Versions Concept DOI: 10.5281/zenodo.24688731}
+  version      = {Version 3.0},
+  doi          = {10.5281/zenodo.24957439},
+  url          = {https://doi.org/10.5281/zenodo.24957439},
+  note         = {Unified Dual-Module Edition; All-Versions Concept DOI: 10.5281/zenodo.24688731}
 }
 ```

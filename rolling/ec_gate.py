@@ -13,6 +13,8 @@ from torch.nn import functional as F
 from .sandbox_suites import assert_no_dim2_leakage
 from .state_engine import CanonicalAction, check_or_strip_target_leakage, parse_canonical_action
 
+_IQR_STD_FACTOR = 0.377693
+
 
 @dataclass(frozen=True)
 class GateCalibrationConfig:
@@ -288,13 +290,15 @@ class ECGate:
                       (conflict[1] if isinstance(conflict, tuple) else conflict) or action.domain)
             subject = unit.get('subject_id') or cue
             workspace = unit.get('workspace_id') or unit.get('factory') or next(
-                (s.partition(':')[2] for s in unit.get('scopes', ()) if s.startswith('使用工厂:')), pop)
+                (s.partition(':')[2] for s in unit.get('scopes', ()) if s.startswith('使用企业:')), pop)
             operation = next((s.removeprefix('操作:') for s in unit.get('scopes', ()) if s.startswith('操作:')), family)
             info[uid] = dict(unit, env_value=action.env_value, entity_cue=cue,
                              conflict_family=family, operation_scope=operation,
                              source_identity=(str(workspace), str(subject)), condition_type=condition.removesuffix('条件'),
                              root_cause=cause, epistemic_state=epistemic,
-                             exec_valid=unit.get('exec_valid', True), uncertain=unit.get('uncertain', False),
+                             exec_valid=unit.get('exec_valid', True),
+                             superseded=bool(unit.get('superseded', False)),
+                             uncertain=unit.get('uncertain', False),
                              scope_roles=unit.get('scope_roles', {}))
         keys = self.project_iso(torch.stack(sem)) if sem else mean.new_empty((0, entry_dim))
         return GateKeyBank(tuple(info), keys, emp, sat, env, mean.new_tensor([u['weight'] for u in units]), info,
@@ -432,7 +436,7 @@ class ECGate:
                 mid = middle(ref)
                 # A biased validation set cannot shrink the signed spherical null (mean 0, variance 1/d).
                 loc = max(float(mid.mean()), -base_shift)
-                scale = max(float(mid.std(correction=0)), radial_std)
+                scale = max(float(mid.std(correction=0)) / _IQR_STD_FACTOR, radial_std)
                 tail = float(ref.flatten().kthvalue(order(ref.numel())).values)
                 z = max((tail - loc) / scale, NormalDist().inv_cdf(1 - self.config.alpha / 2))
                 for uid, values in nulls.items():
@@ -440,8 +444,8 @@ class ECGate:
                         continue
                     rank = bank.q_subspaces[uid].shape[1]
                     unit_mid = middle(torch.tensor(values, dtype=torch.float64))
-                    emp_cut = float(unit_mid.mean()) + z * float(unit_mid.std(correction=0))
-                    iso_cut = loc - (rank ** 0.5 - 1) * base_shift + z * scale
+                    emp_cut = float(unit_mid.mean()) + z * (float(unit_mid.std(correction=0)) / _IQR_STD_FACTOR)
+                    iso_cut = (loc if rank <= 1 else loc + base_shift) + z * scale
                     gamma_by_uid[uid] = max(emp_cut, iso_cut)
         return ConformalThreshold(safe, domain, self.config.close_threshold, len(trajectories), gamma_by_uid)
 
@@ -497,16 +501,20 @@ class ECGate:
             execution_valid = info.get('exec_valid', True)
             candidate = epistemic in {'candidate', 'contested', 'unknowable', 'corroborated_proposal', '候选'}
             proposal = candidate or info.get('event_kind') == 'proposal'
-            historical = not execution_valid and not proposal
+            superseded = (bool(info.get('superseded', False))
+                          or epistemic in {'superseded', 'retracted'}
+                          or info.get('event_kind') == 'retract')
+            historical = (not execution_valid and not proposal) or superseded
             uncertain = candidate or bool(info.get('uncertain'))
-            if (purpose == 'current_norm' and not execution_valid or
+            if (purpose == 'current_norm' and superseded or
                     purpose == 'prior_norm' and not historical or purpose == 'proposal' and not proposal):
                 latched[uid] = 0
                 continue
             _, cause_negative = _cause_observation(info['root_cause'], observed_env, query_text)
             should_hedge = (condition in ('必要', '都不是') or uncertain or
                             condition == '充分' and cause_negative or purpose != 'current_norm')
-            requirements = bank.k_sat_tokens[uid] if bank.is_lexical[uid] and not should_hedge else ()
+            requirements = (bank.k_sat_tokens[uid]
+                            if bank.is_lexical[uid] and execution_valid and not should_hedge else ())
             predicate, env_value = bank.env_predicates[uid], info['env_value']
             is_probe = bool(predicate and env_value is None)
             probe_key = (operations[uid], predicate)
@@ -541,14 +549,9 @@ class ECGate:
                 unit_gain = min(self.config.deadzone_beta * margin, self.config.max_gain)
                 if requirements and not should_hedge:
                     unit_gain = max(unit_gain, 0.75 * self.config.max_gain)
-                gains[uid] = unit_gain if should_hedge else unit_gain * weight
+                gains[uid] = unit_gain * weight
                 if should_hedge:
                     hedged.add(uid)
-        if any(bank.unit_info[u].get('value_form') != 'persona_register' for u in gains):
-            for u in [u for u in gains if bank.unit_info[u].get('value_form') == 'persona_register']:
-                gains.pop(u, None)
-                hedged.discard(u)
-                latched[u] = 0
         if active_probes:
             probing = set(active_probes.values())
             for u in eligible:
