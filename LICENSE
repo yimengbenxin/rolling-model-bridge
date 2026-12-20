@@ -1,3 +1,77 @@
+Apache-2.0-NoClaude-NOTICE
+Project: Rolling Parametric Memory Bridge
+License revision: 2.0
+Copyright 2026 Yichun Wen
+
+1. Scope and independent rights
+This is a custom, source-available project license. It is not the standard
+Apache License and is not issued or endorsed by the Apache Software Foundation.
+"Covered Material" is the original project material this distribution offers
+under these terms, only to the extent its rightsholders have authorized this
+grant. This includes project-controlled original portions and expressly
+authorized contributions; it does not include third-party works, contributions
+for which relicensing has not been authorized, or material identified as subject
+to separate terms. The accompanying NOTICE identifies project-specific
+exceptions. When authorization to relicense an existing portion is uncertain,
+its prior terms continue to apply. No earlier license, statutory right or
+separate permission is withdrawn or limited by this document.
+
+2. Permissions
+Subject to sections 3 through 5, each granting rightsholder gives you a
+perpetual, worldwide, nonexclusive, royalty-free copyright license to run, reproduce,
+modify, publicly display, distribute and sublicense the Covered Material,
+including in commercial products and in source or binary form. A sublicense
+may not purport to waive sections 3 or 4 for rights received under this license.
+Each granting rightsholder also gives you a perpetual, worldwide, nonexclusive,
+royalty-free patent license to make, have made, use, offer for sale, sell,
+import and otherwise transfer the Covered Material. That patent grant reaches
+only claims the rightsholder can license that are necessarily infringed by
+their contribution alone or by its combination with the work to which it
+was contributed. Your patent license for that work ends if you file patent
+litigation alleging that the work or a contribution to it infringes a patent.
+No trademark right is granted except reasonable identification of origin and
+reproduction of required notices. Commercial use by eligible recipients is
+not prohibited merely because it is commercial.
+
+3. No Claude condition
+No rights are granted by this license to Anthropic, its controlled affiliates,
+or persons acting on their behalf. If you exercise rights under this license,
+you may not submit, expose, or otherwise make the Covered Material or its
+covered portions available to an Anthropic Claude model or service for
+processing. This includes use of Claude Code, an API, proxy, IDE, agent, or
+other intermediary when it actually sends the material to Claude or enables
+Claude to read it. The condition applies even to private use, inference,
+coding, review, and analysis, as well as training, fine-tuning, evaluation,
+distillation, indexing and benchmarking. Using an unrelated tool that happens
+to support Claude does not itself breach this condition if Claude receives
+and can access none of the Covered Material. Public distribution in compliance
+with section 4 is not, on its own, a submission to Claude. This condition
+does not limit separately granted rights, including rights in earlier releases.
+
+4. Mandatory attribution and NOTICE
+Whenever you distribute copies of the Covered Material or a derivative
+containing it, including source distributions, binaries, installers and
+packages, give recipients a copy of this license and include a readable file
+named NOTICE with the distribution. Retain the applicable project name,
+copyright and attribution notices, and applicable third-party notices. You
+may add accurate attribution of your own. Mark materially modified source
+files in a reasonable way. Nothing in NOTICE changes these license terms or
+supersedes any third-party obligations. No splash screen or advertising
+endorsement is required.
+
+5. Termination, warranty and liability
+Rights granted by this license end for a recipient who violates section 3 or 4.
+This does not terminate rights of compliant downstream recipients. If any
+provision is unenforceable, the remaining provisions continue to apply to the
+extent permitted by law. To the extent permitted by law the Covered Material
+is provided as is, without warranties, including title, noninfringement,
+merchantability or fitness for a particular purpose. No contributor is liable
+for losses arising from this license or use of the material, except where
+applicable law or a written agreement requires otherwise.
+
+
+=== PRESERVED APACHE-2.0 TEXT FOR LEGACY / SEPARATELY LICENSED MATERIAL ===
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/

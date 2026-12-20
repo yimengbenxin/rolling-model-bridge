@@ -1,0 +1,7 @@
+Current distribution: Apache-2.0-NoClaude-NOTICE, revision 2.0.
+Last pre-change main snapshot: a78ad2da501e17be4177379b5a04cf598c4827e3
+The published preprint and versioned DOI citation record are unchanged. Third-party benchmark material, including pubbench_assets/, and upstream or mixed portions of the DeepSeek-Harness integration retain their applicable terms. The repository license does not grant any rights in third-party models, datasets or weights.
+Redistributions of covered project material must retain this NOTICE. Prior grants and separately licensed material remain unaffected.
+
+Rolling Parametric Memory Bridge
+Copyright 2026 Yichun Wen

@@ -2,7 +2,9 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24688731.svg)](https://doi.org/10.5281/zenodo.24688731)
 [![Version DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24957439.svg)](https://doi.org/10.5281/zenodo.24957439)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[Current repository license: Apache-2.0-NoClaude-NOTICE (revision 2.0)](./LICENSE) · [Attribution / NOTICE](./NOTICE)
+
+The repository's current custom license applies to project-controlled material only. The published preprint, versioned DOI, and third-party benchmarks keep their existing terms.
 
 **Title / 论文与项目名称:** *Rolling Parametric Memory Bridge (Model Bridge): A Unified Dual-Module Zero-Retraining Parametric Architecture for Enterprise Structured Knowledge Bases and Long-Horizon Conversational Context Streams* / 《滚动参数记忆桥（模型桥）：面向企业结构化断言知识库与长程会话上下文流的双模块零重训参数化架构》（Version 3.0 · Unified Dual-Module Edition）  
 **Author / 作者:** Yichun Wen (文乙纯, Independent Researcher)  
